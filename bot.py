@@ -84,7 +84,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.39"
+VERSION = "3.40"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -149,6 +149,8 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("salud", "", "estado de las APIs y de la caché"),
     ("recordar", " [tiempo] <texto>", "te aviso en X tiempo (10m, 2h, 09:30)"),
     ("convertir", " <formato>", "convierte el archivo al que respondes"),
+    ("separar", "", "separa voz y música de un audio o vídeo"),
+    ("denoise", "", "reduce el ruido de un audio o vídeo con IA"),
     ("resumen", " <url>", "resume un enlace en 5 puntos, sin claves"),
     ("estado", "", "estado y versión del bot"),
     ("version", "", "compara tu versión con la de GitHub"),
@@ -280,6 +282,8 @@ NATIVE_MENU_SKIP = {
     "rumble",
     "bilibili",
     "apistatus",
+    "separar",
+    "denoise",
 }
 
 # --------------------------------------------------------------------------
@@ -7066,10 +7070,321 @@ async def cmd_convertir(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 # --------------------------------------------------------------------------
+# Noise Reducer AI (remove.music): separa voz/música y reduce ruido
+# Portado del scraper de ayashiiiyo:
+# https://gist.github.com/ayashiiiyo/d736bd4e372f4430ffcc9bc72600ea6b
+# --------------------------------------------------------------------------
+NR_API_BASE = "https://api.remove.music"
+NR_APP_END_SECRET = "ae$#@%^6f35deb44eed2c0895992b3a4f$6%d&2e"
+NR_BUNDLE_ID = "com.inverseai.audio_video_noise_reducer"
+NR_UA = "okhttp/4.9.0"
+NR_MIME = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".opus": "audio/opus",
+    ".weba": "audio/webm",
+    ".webm": "audio/webm",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+}
+
+_nr_guest_key: str | None = None
+
+
+def _nr_mime(name: str) -> str:
+    return NR_MIME.get(Path(name or "").suffix.lower()) or "application/octet-stream"
+
+
+def _nr_login_sync() -> str:
+    """Inicia sesión como invitado y guarda el token en memoria."""
+    global _nr_guest_key
+    url = f"{NR_API_BASE}/accounts/v1/login/guest/"
+    data = json.dumps({"bundle_id": NR_BUNDLE_ID}).encode("utf-8")
+    request = Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "User-Agent": NR_UA,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "app-end-secret": NR_APP_END_SECRET,
+        },
+    )
+    try:
+        with urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except (HTTPError, URLError) as exc:
+        raise CommandError(f"No pude iniciar sesión en el servicio de ruido: {exc}")
+    if not payload.get("key"):
+        raise CommandError("El servicio de ruido no devolvió un token.")
+    _nr_guest_key = payload["key"]
+    return _nr_guest_key
+
+
+def _nr_ensure_key_sync() -> str:
+    global _nr_guest_key
+    if _nr_guest_key:
+        return _nr_guest_key
+    return _nr_login_sync()
+
+
+def _nr_request_sync(
+    method: str, url: str, headers: dict | None = None, data=None, timeout: int = 30
+) -> tuple[int, bytes]:
+    """Petición HTTP con reintento automático si el token caduca (401)."""
+    global _nr_guest_key
+    base_headers = {"User-Agent": NR_UA, "Accept": "application/json"}
+    if headers:
+        base_headers.update(headers)
+    if _nr_guest_key and "Authorization" not in base_headers:
+        base_headers["Authorization"] = f"Token {_nr_guest_key}"
+
+    def _do(hdrs):
+        req = Request(url, data=data, method=method, headers=hdrs)
+        with urlopen(req, timeout=timeout) as response:
+            return response.status, response.read()
+
+    try:
+        return _do(base_headers)
+    except HTTPError as exc:
+        body = exc.read()
+        exc.close()
+        if exc.code == 401:
+            try:
+                _nr_login_sync()
+            except CommandError:
+                raise
+            retry_headers = dict(base_headers)
+            retry_headers["Authorization"] = f"Token {_nr_guest_key}"
+            try:
+                return _do(retry_headers)
+            except HTTPError as exc2:
+                body2 = exc2.read()
+                exc2.close()
+                raise CommandError(
+                    f"Error HTTP {exc2.code}: {body2.decode('utf-8', 'replace')[:200]}"
+                )
+            except URLError as exc2:
+                raise CommandError(f"No pude conectar: {exc2.reason}")
+        raise CommandError(f"Error HTTP {exc.code}: {body.decode('utf-8', 'replace')[:200]}")
+    except URLError as exc:
+        raise CommandError(f"No pude conectar: {exc.reason}")
+
+
+def _nr_upload_sync(endpoint: str, blob: bytes, filename: str) -> dict:
+    """Sube un archivo como multipart/form-data y devuelve el JSON del servidor."""
+    _nr_ensure_key_sync()
+    boundary = "----nr" + uuid.uuid4().hex
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="input_audio"; filename="{filename}"\r\n'
+        f"Content-Type: {_nr_mime(filename)}\r\n\r\n"
+    ).encode("utf-8")
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    body = head + blob + tail
+    url = f"{NR_API_BASE}{endpoint}"
+    status, raw = _nr_request_sync(
+        "POST",
+        url,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        data=body,
+        timeout=120,
+    )
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except json.JSONDecodeError:
+        raise CommandError("Respuesta inválida del servidor de ruido.")
+
+
+def _nr_poll_sync(base_path: str, item_id, interval: int = 6, timeout: int = 240) -> dict:
+    """Consulta el estado hasta que termine (3) o falle (>=4)."""
+    deadline = time.time() + timeout
+    last: dict | None = None
+    while time.time() < deadline:
+        time.sleep(interval)
+        url = f"{NR_API_BASE}{base_path}{item_id}/"
+        status, raw = _nr_request_sync("GET", url, timeout=30)
+        try:
+            last = json.loads(raw.decode("utf-8", "replace"))
+        except json.JSONDecodeError:
+            continue
+        st = int((last or {}).get("conversion_status") or 0)
+        if st == 3:
+            return last or {}
+        if st >= 4:
+            raise CommandError(f"El procesamiento falló (estado {st}).")
+    raise CommandError("Tiempo de espera agotado procesando el audio.")
+
+
+def _nr_fetch_media_sync(url: str) -> bytes:
+    request = Request(url, headers={"User-Agent": NR_UA})
+    try:
+        with urlopen(request, timeout=120) as response:
+            return response.read()
+    except (HTTPError, URLError) as exc:
+        raise CommandError(f"No pude descargar el resultado: {exc}")
+
+
+def nr_separate_sync(blob: bytes, filename: str, interval: int = 6, timeout: int = 240) -> dict:
+    uploaded = _nr_upload_sync(
+        "/separator/v1/vocal-music-separations/upload/", blob, filename
+    )
+    infos = uploaded.get("vocal_music_separator_infos") or []
+    child = infos[0] if infos else None
+    if not child or not child.get("id"):
+        raise CommandError("El servidor rechazó el archivo.")
+    done = _nr_poll_sync(
+        "/separator/v1/vocal-music-separations/", child["id"], interval, timeout
+    )
+    vocal = (
+        _nr_fetch_media_sync(done["output_vocal_audio"])
+        if done.get("output_vocal_audio")
+        else None
+    )
+    instrument = (
+        _nr_fetch_media_sync(done["output_instrument_audio"])
+        if done.get("output_instrument_audio")
+        else None
+    )
+    return {
+        "duration": int(float(uploaded.get("duration") or 0)),
+        "model": (child.get("ml_model") or {}).get("title"),
+        "vocal": vocal,
+        "instrument": instrument,
+    }
+
+
+def nr_denoise_sync(blob: bytes, filename: str, interval: int = 6, timeout: int = 240) -> dict:
+    uploaded = _nr_upload_sync(
+        "/denoiser/v1/noise-reductions/upload/", blob, filename
+    )
+    infos = uploaded.get("noise_reduction_infos") or []
+    child = infos[0] if infos else None
+    if not child or not child.get("id"):
+        raise CommandError("El servidor rechazó el archivo.")
+    done = _nr_poll_sync(
+        "/denoiser/v1/noise-reductions/", child["id"], interval, timeout
+    )
+    audio = (
+        _nr_fetch_media_sync(done["output_audio"])
+        if done.get("output_audio")
+        else None
+    )
+    return {
+        "duration": int(float(uploaded.get("duration") or 0)),
+        "model": (child.get("ml_model") or {}).get("title"),
+        "audio": audio,
+    }
+
+
+async def nr_separate(blob: bytes, filename: str, interval: int = 6, timeout: int = 240) -> dict:
+    return await asyncio.to_thread(nr_separate_sync, blob, filename, interval, timeout)
+
+
+async def nr_denoise(blob: bytes, filename: str, interval: int = 6, timeout: int = 240) -> dict:
+    return await asyncio.to_thread(nr_denoise_sync, blob, filename, interval, timeout)
+
+
+def _nr_filename(media) -> str:
+    name = getattr(media, "file_name", None)
+    if name:
+        return name
+    if getattr(media, "mime_type", "") and "video" in (media.mime_type or ""):
+        return "video.mp4"
+    return "audio.mp3"
+
+
+async def cmd_separar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    replied = getattr(message, "reply_to_message", None)
+    if replied is None or not (
+        replied.audio or replied.voice or replied.video or replied.document
+    ):
+        raise CommandError(
+            "Responde a un audio o vídeo con /separar para separar voz y música."
+        )
+    media = replied.audio or replied.voice or replied.video or replied.document
+    if media is None:
+        raise CommandError("No pude leer el archivo de ese mensaje.")
+    blob = bytes(await (await media.get_file()).download_as_bytearray())
+    if len(blob) > 20 * 1024 * 1024:
+        raise CommandError("El archivo pasa de 20 MB: Telegram no me deja bajarlo así.")
+    status = await message.reply_text("🎧 Separando voz y música… (15-60 s)")
+    try:
+        result = await nr_separate(blob, _nr_filename(media))
+    finally:
+        try:
+            await status.delete()
+        except TelegramError:
+            pass
+    sent = 0
+    if result.get("vocal"):
+        caption = f"🎤 Voz — {result.get('model') or 'IA'}"
+        if result.get("duration"):
+            caption += f" ({result['duration']} s)"
+        try:
+            await message.reply_audio(audio=result["vocal"], filename="vocal.mp3", caption=caption)
+        except TelegramError:
+            await message.reply_document(document=result["vocal"], filename="vocal.mp3", caption=caption)
+        sent += 1
+    if result.get("instrument"):
+        caption = f"🎵 Música — {result.get('model') or 'IA'}"
+        try:
+            await message.reply_audio(audio=result["instrument"], filename="musica.mp3", caption=caption)
+        except TelegramError:
+            await message.reply_document(document=result["instrument"], filename="musica.mp3", caption=caption)
+        sent += 1
+    if not sent:
+        raise CommandError("El servidor no devolvió resultados.")
+
+
+async def cmd_denoise(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    replied = getattr(message, "reply_to_message", None)
+    if replied is None or not (
+        replied.audio or replied.voice or replied.video or replied.document
+    ):
+        raise CommandError(
+            "Responde a un audio o vídeo con /denoise para reducir el ruido."
+        )
+    media = replied.audio or replied.voice or replied.video or replied.document
+    if media is None:
+        raise CommandError("No pude leer el archivo de ese mensaje.")
+    blob = bytes(await (await media.get_file()).download_as_bytearray())
+    if len(blob) > 20 * 1024 * 1024:
+        raise CommandError("El archivo pasa de 20 MB: Telegram no me deja bajarlo así.")
+    status = await message.reply_text("🔇 Reduciendo ruido… (15-60 s)")
+    try:
+        result = await nr_denoise(blob, _nr_filename(media))
+    finally:
+        try:
+            await status.delete()
+        except TelegramError:
+            pass
+    if result.get("audio"):
+        caption = f"🔇 Limpio — {result.get('model') or 'IA'}"
+        if result.get("duration"):
+            caption += f" ({result['duration']} s)"
+        try:
+            await message.reply_audio(audio=result["audio"], filename="limpio.mp3", caption=caption)
+        except TelegramError:
+            await message.reply_document(document=result["audio"], filename="limpio.mp3", caption=caption)
+    else:
+        raise CommandError("El servidor no devolvió resultados.")
+
+
+# --------------------------------------------------------------------------
 # Resumen de un enlace (extractivo, sin claves de IA)
 # --------------------------------------------------------------------------
 SUMMARY_POINTS = 5
 SUMMARY_LIMIT = 2600
+SUMMARY_MIN_CHARS = 400
 SUMMARY_MIN_CHARS = 400
 
 # Palabras vacías en los idiomas que más se resumen (es, en, fr, pt).
@@ -9685,6 +10000,8 @@ HANDLERS = {
     "salud": cmd_salud,
     "recordar": cmd_recordar,
     "convertir": cmd_convertir,
+    "separar": cmd_separar,
+    "denoise": cmd_denoise,
     "resumen": cmd_resumen,
     "estado": cmd_estado,
     "version": cmd_version,
