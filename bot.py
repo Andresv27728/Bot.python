@@ -84,7 +84,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.40"
+VERSION = "3.41"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -9653,6 +9653,332 @@ async def cmd_oploverz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 # --------------------------------------------------------------------------
+# Threads sin yt-dlp
+# yt-dlp recibe 429/403 de Threads (Meta frena a los extractores genéricos).
+# La web de Threads usa su propia API GraphQL para visitantes sin cuenta y esa
+# sí responde: devuelve el texto, las fotos y los vídeos del post en JSON.
+# --------------------------------------------------------------------------
+THREADS_SITE = "https://www.threads.com"
+THREADS_APP_ID = "238260118697367"
+THREADS_ASBD_ID = "359341"
+THREADS_POST_DOC = "28881847464743900"
+THREADS_MAX_MEDIA = 10  # fotos y vídeos que mando de un carrusel
+THREADS_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36"
+)
+THREADS_CODE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+# La consulta declara estos interruptores internos y hay que mandarlos todos;
+# si falta uno, Threads contesta «execution error» aunque el post exista.
+THREADS_RELAY_PROVIDERS = (
+    "BarcelonaHasCommunityPermalinkPivots",
+    "BarcelonaHasPodcastV2Consumption",
+    "BarcelonaHasPodcastV2Production",
+    "BarcelonaHasInsightsPermalinkUFI",
+    "BarcelonaHasBestOfThreads",
+    "BarcelonaShouldShowFediverseM1Features",
+    "BarcelonaHasDearAlgoConsumption",
+    "BarcelonaHasMetaAiContentAttachments",
+    "BarcelonaShouldFetchPostAuthorFullName",
+    "BarcelonaIsLoggedIn",
+    "BarcelonaMessagesHasLiveChatMessaging",
+    "BarcelonaHasEventBadge",
+    "BarcelonaMessagingHasMetaAIBot",
+    "BarcelonaGenAIRepliesEnabled",
+    "BarcelonaIsSearchDiscoveryEnabled",
+    "BarcelonaHasCommunities",
+    "BarcelonaHasGameScoreShare",
+    "BarcelonaHasPublicViewCountCard",
+    "BarcelonaHasCommunityEmojiUpdateCard",
+    "BarcelonaHasCommunityEntityCard",
+    "BarcelonaHasScorecardCommunity",
+    "BarcelonaHasSportTeamAllegianceCard",
+    "BarcelonaHasNewspaperLinkStyle",
+    "BarcelonaHasMessaging",
+    "BarcelonaHasPodcastTranscriptConsumption",
+    "BarcelonaOptionalCookiesEnabled",
+    "BarcelonaShouldFulfillLightboxQuery",
+    "BarcelonaCanSeeSponsoredContent",
+    "BarcelonaHasWebFavicons",
+    "BarcelonaIsCrawler",
+    "BarcelonaHasDearAlgoWebProduction",
+    "BarcelonaHasCommunityTopContributors",
+    "BarcelonaHasUnseenReplies",
+    "BarcelonaHasCustomLikesConsumption",
+    "BarcelonaHasViewerReplied",
+    "BarcelonaHasPrivateRepliesDeprecation",
+    "BarcelonaHasGhostPostEmojiActivation",
+    "BarcelonaHasGhostPostProduction",
+    "BarcelonaHasNewsletterLinkPreview",
+    "BarcelonaShouldShowFediverseM075Features",
+    "BarcelonaIsInternalUser",
+)
+THREADS_RELAY_TRUE = frozenset(
+    {
+        "BarcelonaHasCommunities",
+        "BarcelonaHasCommunitiesOrLoggedOut",
+        "BarcelonaHasCommunityEmojiUpdateCard",
+        "BarcelonaHasDearAlgoConsumption",
+        "BarcelonaHasGameScoreShare",
+        "BarcelonaHasMusic",
+        "BarcelonaHasPodcastTranscriptConsumption",
+        "BarcelonaHasPodcastV2Consumption",
+        "BarcelonaHasPublicViewCountCard",
+        "BarcelonaHasViewerReplied",
+        "BarcelonaIsLoggedOut",
+        "BarcelonaOptionalCookiesEnabled",
+        "BarcelonaShouldFulfillLightboxQuery",
+    }
+)
+
+
+def _threads_es(url: str) -> bool:
+    """¿El enlace es de Threads?"""
+    host = _redes_host(url)
+    return any(
+        host == domain or host.endswith("." + domain)
+        for domain in ("threads.net", "threads.com")
+    )
+
+
+def _threads_code(url: str) -> str:
+    """Saca el código corto del post: /@usuario/post/CODIGO o /t/CODIGO."""
+    raw = url if "://" in url else "https://" + url.lstrip("/")
+    path = urlsplit(raw).path
+    match = re.search(r"/(?:post|t)/([A-Za-z0-9_-]{4,})", path)
+    if not match:
+        raise CommandError(
+            "Ese enlace de Threads no es de una publicación. Copia el enlace de "
+            "un post (…/@usuario/post/XXXX) y pásalo otra vez."
+        )
+    return match.group(1)
+
+
+def _threads_post_id(code: str) -> str:
+    """Código corto → id numérico del post (base 64 de Instagram)."""
+    number = 0
+    for char in code:
+        number = number * 64 + THREADS_CODE_CHARS.index(char)
+    return str(number)
+
+
+def _threads_variables(post_id: str) -> dict:
+    values: dict[str, object] = {"postID": post_id}
+    for provider in THREADS_RELAY_PROVIDERS:
+        values["__relay_internal__pv__" + provider + "relayprovider"] = (
+            provider in THREADS_RELAY_TRUE
+        )
+    return values
+
+
+def _threads_graphql(post_id: str) -> dict:
+    """Pide el post a la API pública de la web de Threads."""
+    csrf = uuid.uuid4().hex
+    lsd = "AV" + uuid.uuid4().hex[:9]
+    body = urlencode(
+        {
+            "lsd": lsd,
+            "doc_id": THREADS_POST_DOC,
+            "variables": json.dumps(
+                _threads_variables(post_id), separators=(",", ":")
+            ),
+            "fb_api_req_friendly_name": "BarcelonaPostPageTargetQuery",
+            "fb_api_caller_class": "RelayModern",
+            "server_timestamps": "true",
+            "__a": "1",
+            "__comet_req": "29",
+            "__user": "0",
+            "av": "0",
+        }
+    ).encode("utf-8")
+    request = Request(
+        THREADS_SITE + "/graphql/query",
+        data=body,
+        method="POST",
+        headers={
+            "User-Agent": THREADS_UA,
+            "Accept": "*/*",
+            "Accept-Language": "es,en;q=0.8",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": THREADS_SITE,
+            "Referer": THREADS_SITE + "/",
+            "X-ASBD-ID": THREADS_ASBD_ID,
+            "X-CSRFToken": csrf,
+            "X-FB-Friendly-Name": "BarcelonaPostPageTargetQuery",
+            "X-FB-LSD": lsd,
+            "X-IG-App-ID": THREADS_APP_ID,
+            "X-Logged-Out-Threads-Migrated-Request": "true",
+            "Cookie": f"csrftoken={csrf}",
+        },
+    )
+    try:
+        with urlopen(request, timeout=REDES_ESPERA) as response:
+            raw = response.read()
+    except HTTPError as exc:
+        if exc.code in (403, 429):
+            raise CommandError(
+                f"Threads está frenando las peticiones desde este servidor "
+                f"(error {exc.code}). Prueba otra vez en un rato."
+            ) from exc
+        raise CommandError(f"Threads respondió con error {exc.code}.") from exc
+    except (URLError, TimeoutError) as exc:
+        raise CommandError("No pude hablar con Threads: el sitio no respondió.") from exc
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError as exc:
+        raise CommandError("Threads devolvió una página en vez del post.") from exc
+    media = (payload.get("data") or {}).get("media")
+    if not isinstance(media, dict) or not media.get("pk"):
+        raise CommandError(
+            "No encontré esa publicación: puede ser privada, haber caducado o "
+            "estar borrada."
+        )
+    return media
+
+
+def _threads_mejor_video(media: dict) -> str:
+    """URL del vídeo de más calidad que traiga el post."""
+    best = None
+    for item in media.get("video_versions") or []:
+        if not isinstance(item, dict) or not item.get("url"):
+            continue
+        width = int(item.get("width") or 0)
+        if best is None or width > best[0]:
+            best = (width, str(item["url"]))
+    return best[1] if best else ""
+
+
+def _threads_mejor_foto(media: dict) -> str:
+    """URL de la foto de más tamaño que traiga el post."""
+    versions = media.get("image_versions2") or {}
+    best = None
+    for item in versions.get("candidates") or []:
+        if not isinstance(item, dict) or not item.get("url"):
+            continue
+        width = int(item.get("width") or 0)
+        if best is None or width > best[0]:
+            best = (width, str(item["url"]))
+    return best[1] if best else ""
+
+
+def _threads_items(media: dict) -> list[dict]:
+    """Cada foto o vídeo del post; los carruseles traen varios bloques."""
+    blocks = media.get("carousel_media") or [media]
+    items: list[dict] = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        video = _threads_mejor_video(block)
+        if video:
+            items.append({"kind": "video", "url": video})
+            continue
+        photo = _threads_mejor_foto(block)
+        if photo:
+            items.append({"kind": "photo", "url": photo})
+    return items[:THREADS_MAX_MEDIA]
+
+
+def _threads_archivo(url: str, destino: Path, job: DownloadJob) -> Path:
+    """Baja un archivo de Threads por trozos para no llenar la memoria."""
+    request = Request(url, headers={"User-Agent": THREADS_UA, "Accept": "*/*"})
+    with urlopen(request, timeout=REDES_ESPERA) as response:
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        with destino.open("wb") as handle:
+            while True:
+                chunk = response.read(256 * 1024)
+                if not chunk:
+                    break
+                if job.cancelled:
+                    raise DownloadCancelled("Descarga cancelada ⛔️")
+                done += len(chunk)
+                if done > REDES_LIMITE * REDES_PARTES:
+                    raise CommandError(
+                        "Ese archivo pasa del máximo que puedo mandar por Telegram."
+                    )
+                handle.write(chunk)
+                job.track(done, total)
+    return destino
+
+
+def _threads_bajar(url: str, folder: str, job: DownloadJob) -> dict:
+    """Lee el post de Threads y deja sus fotos y vídeos en disco."""
+    code = _threads_code(url)
+    job.stage = "Leyendo la publicación de Threads"
+    media = _threads_graphql(_threads_post_id(code))
+    author = str((media.get("user") or {}).get("username") or "")
+    caption = str((media.get("caption") or {}).get("text") or "").strip()
+    items = _threads_items(media)
+    files: list[dict] = []
+    for index, item in enumerate(items, 1):
+        job.stage = f"Bajando el archivo {index} de {len(items)}"
+        suffix = ".mp4" if item["kind"] == "video" else ".jpg"
+        path = Path(folder) / f"threads-{code}-{index}{suffix}"
+        files.append(
+            {
+                "kind": item["kind"],
+                "path": _threads_archivo(item["url"], path, job),
+            }
+        )
+    link = str(media.get("canonical_url") or "").strip()
+    if not link:
+        link = f"https://www.threads.com/@{author}/post/{code}" if author else ""
+    return {
+        "code": code,
+        "author": author,
+        "caption": caption,
+        "link": link,
+        "files": files,
+    }
+
+
+async def _threads_entregar(message, job: DownloadJob, data: dict) -> None:
+    """Manda el texto del post o sus fotos y vídeos."""
+    author = data["author"]
+    caption = data["caption"]
+    files: list[dict] = data["files"]
+    head = "🧵 Threads · @" + author if author else "🧵 Threads"
+    if not files:
+        lines = [head]
+        if caption:
+            lines.append(caption)
+        else:
+            lines.append("Esa publicación no tiene texto ni archivos que bajar.")
+        if data["link"]:
+            lines.append(data["link"])
+        await message.reply_text(truncate("\n\n".join(lines), 3800))
+        return
+    job.stage = "Subiendo los archivos a Telegram"
+    for index, item in enumerate(files, 1):
+        lines = [head]
+        if len(files) > 1:
+            lines.append(f"📎 {index}/{len(files)}")
+        if caption:
+            lines.append(truncate(caption, 800))
+        text = truncate("\n".join(lines), 1000)
+        with item["path"].open("rb") as handle:
+            if item["kind"] == "video":
+                await message.reply_video(
+                    video=handle, caption=text, supports_streaming=True
+                )
+            else:
+                await message.reply_photo(photo=handle, caption=text)
+
+
+async def _threads_descargar(update: Update, link: str) -> None:
+    """Tronco de /threads (y de /descargar con enlaces de Threads)."""
+    message = update.effective_message
+    try:
+        async with download_task(update, "Threads · descarga") as job:
+            with tempfile.TemporaryDirectory(prefix="threads-") as folder:
+                data = await asyncio.to_thread(_threads_bajar, link, folder, job)
+                _dl_check(job)
+                await _threads_entregar(message, job, data)
+    except DownloadCancelled:
+        raise
+
+
+# --------------------------------------------------------------------------
 # Descargas de redes sociales con yt-dlp
 # Una sola tubería para todas las plataformas: yt-dlp resuelve el enlace, se
 # baja el archivo a disco (para no llenar la memoria) y se manda al chat, en
@@ -9927,6 +10253,9 @@ async def _redes_descargar(
                 f"Ese enlace no es de {etiqueta}. Para cualquier otro sitio "
                 "usa /descargar."
             )
+    if _threads_es(link):
+        await _threads_descargar(update, link)
+        return
     message = update.effective_message
     try:
         async with download_task(update, f"{etiqueta} · descarga") as job:
