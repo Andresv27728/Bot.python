@@ -84,7 +84,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.41"
+VERSION = "3.42"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -197,7 +197,7 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("claves", "", "estado de las claves de APIs"),
     ("iss", "", "dónde está la Estación Espacial Internacional"),
     ("arte", " <búsqueda>", "obras de arte del museo de Chicago"),
-    ("poema", " [autor]", "poema al azar de la web, traducido al español"),
+    ("poema", " [autor]", "poema al azar, traducido y publicado en telegra.ph"),
     ("consejo", "", "un consejo al azar, en inglés y español"),
     ("nombre", " <nombre>", "edad, género y país probables de un nombre"),
     ("feriados", " <código país> [año]", "feriados oficiales (ej. /feriados CO)"),
@@ -2330,7 +2330,9 @@ async def cmd_wayback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await update.effective_message.reply_text(truncate(await wayback_report(url)))
 
 
-async def publish_report(title: str, body_text: str) -> str:
+async def publish_report(
+    title: str, body_text: str, author_name: str = "Bot"
+) -> str:
     account = await http_post_json(
         "https://api.telegra.ph/createAccount",
         {"short_name": "botpy", "author_name": "Bot"},
@@ -2347,7 +2349,7 @@ async def publish_report(title: str, body_text: str) -> str:
         {
             "access_token": token,
             "title": title[:256],
-            "author_name": "Bot",
+            "author_name": author_name[:128] or "Bot",
             "content": content,
         },
     )
@@ -3251,7 +3253,8 @@ async def _poema_de_autor(autor: str) -> dict:
         ) from exc
 
 
-async def poem_report(author: str | None) -> str:
+async def poem_parts(author: str | None) -> tuple[str, str, str, str]:
+    """Título, poeta, nota de origen y texto del poema, listos para publicar."""
     try:
         poema = await (_poema_de_autor(author) if author else _poema_web())
     except (CommandError, ValueError, OSError):
@@ -3259,9 +3262,10 @@ async def poem_report(author: str | None) -> str:
             raise
         title, poet, lines = random.choice(POEMAS)
         return (
-            f"📜 {title}\n✍️ {poet}\n\n"
-            + "\n".join(lines)
-            + "\n\n📚 repertorio local (la web no respondió)"
+            title,
+            poet,
+            "📚 repertorio local (la web no respondió)",
+            "\n".join(lines),
         )
     titulo = poema["title"]
     texto = poema["text"]
@@ -3285,14 +3289,17 @@ async def poem_report(author: str | None) -> str:
                 titulo = (await traducir_largo(poema["title"]))[0] or titulo
             except (CommandError, ValueError, OSError):
                 pass
-    return truncate(
-        f"📜 {titulo}\n✍️ {poema['author']}\n{nota}\n\n{texto}"
-    )
+    return titulo, poema["author"], nota, texto
 
 
 async def cmd_poema(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     author = " ".join(context.args).strip() if context.args else None
-    await update.effective_message.reply_text(truncate(await poem_report(author)))
+    titulo, poeta, nota, texto = await poem_parts(author)
+    await update.effective_message.reply_text(
+        truncate(
+            await publish_report(titulo, f"{texto}\n\n{nota}", author_name=poeta)
+        )
+    )
 
 
 async def advice_report() -> str:
