@@ -84,7 +84,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.38"
+VERSION = "3.39"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -149,7 +149,7 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("salud", "", "estado de las APIs y de la caché"),
     ("recordar", " [tiempo] <texto>", "te aviso en X tiempo (10m, 2h, 09:30)"),
     ("convertir", " <formato>", "convierte el archivo al que respondes"),
-    ("resumen", " <url>", "resume el contenido de un enlace"),
+    ("resumen", " <url>", "resume un enlace en 5 puntos, sin claves"),
     ("estado", "", "estado y versión del bot"),
     ("version", "", "compara tu versión con la de GitHub"),
     ("calc", " <operación>", "calculadora (ej. 2+2*3)"),
@@ -7066,17 +7066,263 @@ async def cmd_convertir(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 # --------------------------------------------------------------------------
-# Resumen de un enlace
+# Resumen de un enlace (extractivo, sin claves de IA)
 # --------------------------------------------------------------------------
-async def summarize_url(url: str) -> str:
-    page = await http_text(url)
-    text = re.sub(r"\s+", " ", strip_html(page)).strip()
-    if len(text) < 200:
-        raise CommandError("No pude sacar texto de ese enlace (¿necesita iniciar sesión?).")
-    answer = await deepai_chat(
-        "Resume este texto en español en 5 puntos cortos, con viñetas:\n\n" + text[:6000]
+SUMMARY_POINTS = 5
+SUMMARY_LIMIT = 2600
+SUMMARY_MIN_CHARS = 400
+
+# Palabras vacías en los idiomas que más se resumen (es, en, fr, pt).
+SUMMARY_STOPWORDS = set(
+    """
+    a al algo algun alguna algunas alguno algunos ante antes aquel aquella
+    aquellas aquello aquellos aqui asi aun cada como con contra cual cuales
+    cuando de del desde donde dos el ella ellas ello ellos en entre era eran
+    eres es esa esas ese eso esos esta estaba estan estas este esto estos estoy
+    fue fueron ha haber han hasta hay la las le les lo los mas me mi mis mucho
+    muchos muy nada ni no nos nosotros o os otra otro para pero poco por porque
+    que quien se sea segun ser si sido sin sobre solo son su sus tambien tan
+    tanto te tengo tiene tienen todo todos tu tus un una unas uno unos usted
+    ustedes y ya yo
+    the a an and are as at be been but by for from had has have he her his i if
+    in into is it its my not of on or our she that their them there these they
+    this those to was were what when which who will with would you your
+    le les des du et en est un une pour pas que qui dans sur au aux avec ce ces
+    cette il elle ils elles nous vous son sa ses ont plus par ne
+    o os um uma de da do das dos em no na nas para com que se por aos eu voce
+    """.split()
+)
+
+SUMMARY_NOISE = re.compile(
+    r"(?is)<(script|style|noscript|svg|iframe|form|button|select|textarea|"
+    r"footer|nav|aside|header)\b[^>]*>.*?</\1>"
+)
+WIKI_PAGE = re.compile(
+    r"^https?://([a-z]{2,3})\.(?:m\.)?wikipedia\.org/wiki/([^?#]+)", re.I
+)
+
+def _strip_wiki_markup(text: str) -> str:
+    """Quita plantillas, enlaces wiki y etiquetas que se cuelan como texto."""
+    for _ in range(3):
+        text = re.sub(r"\{\{[^{}]*\}\}", " ", text)
+    text = re.sub(r"\[\[([^\]|]+)\|([^\]]+)\]\]", r"\2", text)
+    text = re.sub(r"\[\[([^\]]+)\]\]", r"\1", text)
+    text = re.sub(r"\[(?:https?://)?[^\]]{0,200}\]", " ", text)
+    text = re.sub(r"</?[a-z][^>]{0,200}>", " ", text, flags=re.I)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _looks_like_junk(text: str) -> bool:
+    """Descarta trozos de código, JSON o scripts que quedaron como texto."""
+    if not text:
+        return True
+    symbols = sum(text.count(char) for char in '{}[]"\\|=<>')
+    if symbols / len(text) > 0.04:
+        return True
+    return bool(re.search(r'"(?:template|href|params|target)"\s*:', text))
+
+
+def _page_title(page: str) -> str:
+    """Título de la página, por orden de fiabilidad."""
+    candidates: list[str] = []
+    meta = re.search(
+        r"(?is)<meta[^>]+(?:property|name)=[\"'](?:og:title|twitter:title)[\"'][^>]*>",
+        page,
     )
-    return truncate(f"📝 Resumen de {url}\n\n{answer}", 3000)
+    if meta:
+        content = re.search(r"(?i)content=[\"']([^\"']+)", meta.group(0))
+        if content:
+            candidates.append(content.group(1))
+    for pattern in (r"(?is)<h1[^>]*>(.*?)</h1>", r"(?is)<title[^>]*>(.*?)</title>"):
+        match = re.search(pattern, page)
+        if match:
+            candidates.append(match.group(1))
+    for raw in candidates:
+        title = re.sub(r"\s+", " ", strip_html(raw)).strip()
+        if title:
+            return truncate(html.unescape(title), 160)
+    return ""
+
+
+def _page_paragraphs(page: str) -> list[str]:
+    """Párrafos con texto útil: quita menús, scripts y avisos de cookies."""
+    page = re.sub(r"(?is)<!--.*?-->", " ", page)
+    page = re.sub(r"(?is)<head\b[^>]*>.*?</head>", " ", page)
+    page = SUMMARY_NOISE.sub(" ", page)
+    for pattern in (
+        r"(?is)<article\b[^>]*>(.*?)</article>",
+        r"(?is)<main\b[^>]*>(.*?)</main>",
+    ):
+        match = re.search(pattern, page)
+        if match and len(strip_html(match.group(1))) > 400:
+            page = match.group(1)
+            break
+    blocks = re.split(
+        r"(?i)</(?:p|div|section|li|h[1-6]|tr|td|blockquote|pre|dd|figcaption)\s*>",
+        page,
+    )
+    paragraphs: list[str] = []
+    for block in blocks:
+        text = _strip_wiki_markup(strip_html(block))
+        if len(text) >= 60 and not _looks_like_junk(text):
+            paragraphs.append(text)
+    if not paragraphs:
+        text = _strip_wiki_markup(strip_html(page))
+        if text and not _looks_like_junk(text):
+            paragraphs = [text]
+    return paragraphs[:200]
+
+
+async def _wiki_extract(lang: str, title: str, intro: bool) -> tuple[str, str] | None:
+    params = {
+        "action": "query",
+        "prop": "extracts",
+        "explaintext": "1",
+        "redirects": "1",
+        "format": "json",
+        "titles": title,
+    }
+    if intro:
+        params["exintro"] = "1"
+    data = await http_json(f"https://{lang}.wikipedia.org/w/api.php", params)
+    pages = ((data or {}).get("query") or {}).get("pages") or {}
+    for page in pages.values():
+        text = str(page.get("extract") or "").strip()
+        if text:
+            return str(page.get("title") or title), text
+    return None
+
+
+async def _wiki_plain_text(url: str) -> tuple[str, str, str] | None:
+    """(título, entradilla, texto completo) de un artículo de Wikipedia."""
+    match = WIKI_PAGE.match(url)
+    if not match:
+        return None
+    lang = match.group(1).lower()
+    title = unquote(match.group(2)).replace("_", " ")
+    intro = await _wiki_extract(lang, title, True)
+    if not intro:
+        return None
+    name, lead = intro
+    if len(lead) >= 200:
+        return name, lead, ""
+    full = await _wiki_extract(lang, name, False)
+    return (name, lead, full[1] if full else "")
+
+
+def _cut_sentences(text: str, limit: int) -> str:
+    """Corta por frases completas, sin dejar una a medias."""
+    text = re.sub(r"\s+", " ", text).strip()
+    pieces: list[str] = []
+    total = 0
+    for sentence in re.split(r"(?<=[.!?…])\s+", text):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if total + len(sentence) + 1 > limit:
+            break
+        pieces.append(sentence)
+        total += len(sentence) + 1
+    return " ".join(pieces) if pieces else truncate(text, limit)
+
+
+def _summary_sentences(text: str) -> list[str]:
+    text = re.sub(r"\s+", " ", text)
+    sentences: list[str] = []
+    for sentence in re.split(r"(?<=[.!?…])\s+", text):
+        sentence = sentence.strip(" -–—•·|»«\"'")
+        words = sentence.split()
+        if 6 <= len(words) <= 90:
+            sentences.append(sentence)
+    return sentences
+
+
+def _summarize_text(paragraphs: list[str], points: int = SUMMARY_POINTS) -> str:
+    """Elige las frases más representativas, en el orden del texto."""
+    sentences: list[str] = []
+    for paragraph in paragraphs:
+        sentences.extend(_summary_sentences(paragraph))
+    if not sentences:
+        return ""
+    freq: dict[str, int] = {}
+    for sentence in sentences:
+        for word in re.findall(r"[^\W\d_]{4,}", sentence.lower()):
+            if word not in SUMMARY_STOPWORDS:
+                freq[word] = freq.get(word, 0) + 1
+    chosen: list[str]
+    if not freq:
+        chosen = sentences[:points]
+    else:
+        top = max(freq.values())
+        scored: list[tuple[float, int, str]] = []
+        for index, sentence in enumerate(sentences):
+            words = [
+                word
+                for word in re.findall(r"[^\W\d_]{4,}", sentence.lower())
+                if word not in SUMMARY_STOPWORDS
+            ]
+            if not words:
+                continue
+            score = sum(freq[word] / top for word in words) / (len(words) ** 0.5)
+            # Lo que abre el texto suele ser la idea principal: pesa más.
+            score *= 1 + 0.6 / (1 + index)
+            scored.append((score, index, sentence))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        chosen = [item[2] for item in sorted(scored[:points], key=lambda i: i[1])]
+    bullets: list[str] = []
+    total = 0
+    for sentence in chosen:
+        bullet = f"• {sentence}"
+        if total + len(bullet) > SUMMARY_LIMIT:
+            break
+        bullets.append(bullet)
+        total += len(bullet) + 1
+    return "\n".join(bullets)
+
+
+async def summarize_url(url: str) -> str:
+    wiki: tuple[str, str] | None = None
+    try:
+        wiki = await _wiki_plain_text(url)
+    except (CommandError, HTTPError, URLError, TimeoutError, OSError, ValueError):
+        wiki = None
+    if wiki:
+        title, lead, body = wiki
+        if len(lead) >= 200:
+            summary = _cut_sentences(lead, SUMMARY_LIMIT)
+        else:
+            paragraphs = [
+                line.strip() for line in body.splitlines() if len(line.strip()) >= 60
+            ] or [body]
+            summary = _summarize_text(paragraphs)
+    else:
+        try:
+            page = await http_text(url)
+        except HTTPError as exc:
+            raise CommandError(
+                f"El enlace respondió HTTP {exc.code}. ¿Seguro que la página existe?"
+            )
+        title = _page_title(page)
+        paragraphs = _page_paragraphs(page)
+        if len("\n".join(paragraphs)) < SUMMARY_MIN_CHARS:
+            raise CommandError(
+                "No pude sacar texto de ese enlace: puede pedir iniciar sesión "
+                "o cargar todo el contenido con JavaScript."
+            )
+        summary = _summarize_text(paragraphs)
+    if not summary:
+        raise CommandError("No encontré frases completas que resumir en ese enlace.")
+    try:
+        translated, language = await traducir_largo(summary, "auto", "es")
+    except (CommandError, HTTPError, URLError, TimeoutError, OSError, ValueError):
+        translated, language = summary, "es"
+    headline = f"📝 Resumen de {url}"
+    if title:
+        headline += f"\n\n🗞 {title}"
+    note = ""
+    if not str(language).lower().startswith("es"):
+        note = f"\n\n🌐 Traducido del {IDIOMAS.get(str(language)[:2], language)}"
+    return truncate(f"{headline}\n\n{translated}{note}", 3800)
 
 
 async def cmd_resumen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -7085,7 +7331,16 @@ async def cmd_resumen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
     if not re.match(r"^https?://", url, re.I):
         raise CommandError("Mándame un enlace que empiece por http:// o https://")
-    await ai_reply(update.effective_message, lambda: summarize_url(url), "")
+    message = update.effective_message
+    status = await message.reply_text("📝 Leyendo el enlace…")
+    try:
+        report = await summarize_url(url)
+    finally:
+        try:
+            await status.delete()
+        except TelegramError:
+            pass
+    await message.reply_text(report, disable_web_page_preview=True)
 
 
 # --------------------------------------------------------------------------
