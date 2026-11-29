@@ -84,7 +84,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.36"
+VERSION = "3.37"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -230,6 +230,17 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("oploverz", " <anime> [ep12]", "busca un anime en Oploverz y te manda el archivo"),
     ("tourl", " <url>", "sube un archivo y devuelve enlaces"),
     ("captura", " <url>", "captura de pantalla de una web"),
+    ("descargar", " <enlace>", "descarga de casi cualquier red social o web"),
+    ("reddit", " <enlace>", "descarga el vídeo de un post de Reddit"),
+    ("discord", " <enlace>", "descarga un archivo de Discord"),
+    ("x", " <enlace>", "descarga el vídeo de un tuit de X (Twitter)"),
+    ("threads", " <enlace>", "descarga un vídeo de Threads"),
+    ("vimeo", " <enlace>", "descarga un vídeo de Vimeo"),
+    ("twitch", " <enlace>", "descarga un clip o vídeo de Twitch"),
+    ("soundcloud", " <enlace>", "descarga una canción de SoundCloud"),
+    ("dailymotion", " <enlace>", "descarga un vídeo de Dailymotion"),
+    ("rumble", " <enlace>", "descarga un vídeo de Rumble"),
+    ("bilibili", " <enlace>", "descarga un vídeo de Bilibili"),
     ("ia", " <pregunta>", "pregúntale a la IA DeepSeek"),
     ("humanizar", " [estilo] <texto>", "reescribe un texto para que suene humano"),
     ("deepai", " <pregunta>", "chatea con la IA de DeepAI"),
@@ -252,7 +263,24 @@ COMMANDS: list[tuple[str, str, str]] = [
 # Telegram solo acepta 100 comandos en el menú nativo. Los que quedan fuera de
 # esa lista siguen funcionando igual y aparecen en /menu y en /help.
 NATIVE_MENU_LIMIT = 100
-NATIVE_MENU_SKIP = {"echo", "aburrido", "consejo"}
+NATIVE_MENU_SKIP = {
+    "echo",
+    "aburrido",
+    "consejo",
+    # Los atajos de descarga no caben en el menú nativo (100 como mucho), pero
+    # siguen funcionando escritos y salen en /menu y en /help.
+    "reddit",
+    "discord",
+    "x",
+    "threads",
+    "vimeo",
+    "twitch",
+    "soundcloud",
+    "dailymotion",
+    "rumble",
+    "bilibili",
+    "apistatus",
+}
 
 # --------------------------------------------------------------------------
 def read_saved_token() -> str | None:
@@ -590,7 +618,9 @@ CATEGORIES: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "Descargas y redes sociales",
                 ("mp3", "mp4", "ytmusic", "yt", "spotify", "spotifydl", "pinterest",
             "instagram", "facebook", "tiktok", "fbstalk", "mediafire", "terabox",
-            "oploverz", "tourl", "captura",
+            "oploverz", "tourl", "captura", "descargar", "reddit", "discord",
+            "x", "threads", "vimeo", "twitch", "soundcloud", "dailymotion",
+            "rumble", "bilibili",
         ),
     ),
     (
@@ -8753,6 +8783,345 @@ async def cmd_oploverz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
 
+
+# --------------------------------------------------------------------------
+# Descargas de redes sociales con yt-dlp
+# Una sola tubería para todas las plataformas: yt-dlp resuelve el enlace, se
+# baja el archivo a disco (para no llenar la memoria) y se manda al chat, en
+# trozos de 45 MB si hace falta, igual que hace /oploverz.
+# --------------------------------------------------------------------------
+REDES_LIMITE = 45 * 1024 * 1024  # máximo que acepta Telegram por mensaje
+REDES_PARTES = 8  # 360 MB por descarga
+REDES_ESPERA = 30  # segundos sin respuesta antes de rendirse
+# Opcional: si dejas un cookies.txt junto a bot.py, se usa para las webs que
+# piden sesión (Instagram, X, Vimeo, YouTube…). Sin él todo sigue funcionando.
+REDES_COOKIES = Path(__file__).resolve().with_name("cookies.txt")
+REDES_AUDIO = {".mp3", ".m4a", ".ogg", ".opus", ".flac", ".wav", ".aac"}
+REDES_VIDEO = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi"}
+
+# comando → (dominios que acepta, nombre para los mensajes)
+REDES_PLATAFORMAS: dict[str, tuple[tuple[str, ...], str]] = {
+    "descargar": ((), "casi cualquier sitio"),
+    "reddit": (("reddit.com", "redd.it", "redditmedia.com"), "Reddit"),
+    "discord": (
+        ("discord.com", "discordapp.com", "discordapp.net", "discord.gg"),
+        "Discord",
+    ),
+    "x": (("x.com", "twitter.com", "t.co"), "X (Twitter)"),
+    "threads": (("threads.net", "threads.com"), "Threads"),
+    "vimeo": (("vimeo.com",), "Vimeo"),
+    "twitch": (("twitch.tv",), "Twitch"),
+    "soundcloud": (("soundcloud.com", "snd.sc"), "SoundCloud"),
+    "dailymotion": (("dailymotion.com", "dai.ly"), "Dailymotion"),
+    "rumble": (("rumble.com",), "Rumble"),
+    "bilibili": (("bilibili.com", "b23.tv"), "Bilibili"),
+}
+
+REDES_AYUDA = (
+    "Sirve para YouTube, TikTok, Instagram, Facebook, X, Reddit, Discord "
+    "(archivos), Vimeo, Twitch, SoundCloud, Dailymotion, Rumble, Bilibili, "
+    "Pinterest, Threads… y miles de webs más.\n\n"
+    "Atajos: /reddit /discord /x /threads /vimeo /twitch /soundcloud "
+    "/dailymotion /rumble /bilibili\n"
+    "Ya dentro: /mp3 /mp4 /tiktok /instagram /facebook /terabox /mediafire."
+)
+
+
+def _redes_modulo():
+    """yt-dlp se importa aquí para que el bot arranque aunque falte."""
+    try:
+        import yt_dlp
+    except ImportError as exc:  # pragma: no cover - depende del hosting
+        raise CommandError(
+            "Me falta yt-dlp en este hosting: añade «yt-dlp» a requirements.txt "
+            "y reinicia el bot."
+        ) from exc
+    return yt_dlp
+
+
+def _redes_host(url: str) -> str:
+    raw = (url or "").strip()
+    if not re.match(r"^[a-z][a-z0-9+.-]*://", raw, re.I):
+        raw = "https://" + raw.lstrip("/")
+    try:
+        return (urlsplit(raw).netloc or "").lower().removeprefix("www.")
+    except ValueError:
+        return ""
+
+
+def _redes_formato() -> str:
+    """Formato que yt-dlp puede entregar en un solo archivo.
+
+    Sin ffmpeg no se pueden pegar la pista de vídeo y la de audio, así que se
+    pide un formato ya combinado; con ffmpeg se permite hasta 720p.
+    """
+    if shutil.which("ffmpeg"):
+        return (
+            "bv*[height<=720][filesize<45M]+ba[filesize<45M]/"
+            "b[height<=720][filesize<45M]/b[filesize<45M]/b[height<=720]/b"
+        )
+    return "b[height<=720][filesize<45M]/b[filesize<45M]/b[height<=720]/b"
+
+
+def _redes_error(exc: Exception) -> str:
+    """Traduce el error de yt-dlp a algo que se entienda en el chat."""
+    text = " ".join(str(exc).split())
+    low = text.lower()
+    if any(
+        word in low
+        for word in ("login", "log in", "sign in", "cookies", "authenticat")
+    ):
+        return (
+            "ese enlace pide iniciar sesión o cookies (cada vez más redes lo "
+            "piden: Instagram, Facebook, X, Threads, Vimeo…). Sin cuenta no hay "
+            "forma de bajarlo desde el bot."
+        )
+    if any(
+        word in low
+        for word in ("private", "unavailable", "not available", "removed", "404")
+    ):
+        return "ese contenido es privado, ha caducado o ya no existe."
+    if "unsupported url" in low:
+        return (
+            "no reconozco ese sitio. Si es un archivo directo, pásalo igual "
+            "por /descargar y lo intento."
+        )
+    if any(word in low for word in ("timed out", "timeout", "connection")):
+        return "el sitio no respondió a tiempo. Prueba otra vez en un rato."
+    if "geo" in low or "country" in low:
+        return "el contenido está bloqueado por país desde el servidor del bot."
+    message = text.removeprefix("ERROR: ")
+    return message[:200] or "no pude descargarlo."
+
+
+def _redes_bajar(url: str, folder: str, job: DownloadJob) -> dict:
+    """Baja con yt-dlp al disco del servidor y devuelve la ruta del archivo."""
+    yt_dlp = _redes_modulo()
+
+    def hook(status: dict) -> None:
+        if job.cancelled:
+            raise DownloadCancelled("Descarga cancelada ⛔️")
+        if status.get("status") == "downloading":
+            total = _size_bytes(
+                status.get("total_bytes") or status.get("total_bytes_estimate") or 0
+            )
+            job.track(int(status.get("downloaded_bytes") or 0), total)
+        elif status.get("status") == "finished":
+            job.stage = "Preparando el archivo para Telegram"
+
+    options = {
+        "outtmpl": str(Path(folder) / "%(title).80s-%(id)s.%(ext)s"),
+        "format": _redes_formato(),
+        "noplaylist": True,
+        "playlist_items": "1",
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "consoletitle": False,
+        "retries": 2,
+        "fragment_retries": 2,
+        "socket_timeout": REDES_ESPERA,
+        "progress_hooks": [hook],
+        "overwrites": True,
+        "continuedl": True,
+        "cachedir": False,
+        "windowsfilenames": True,
+    }
+    if REDES_COOKIES.is_file():
+        options["cookiefile"] = str(REDES_COOKIES)
+    job.stage = "Buscando el contenido en el enlace"
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except DownloadCancelled:
+        raise
+    except Exception as exc:  # yt-dlp lanza DownloadError y variantes
+        if job.cancelled:
+            raise DownloadCancelled("Descarga cancelada ⛔️") from exc
+        raise CommandError("No pude descargarlo: " + _redes_error(exc)) from exc
+    if isinstance(info, dict) and info.get("_type") == "playlist":
+        entries = [entry for entry in (info.get("entries") or []) if isinstance(entry, dict)]
+        if not entries:
+            raise CommandError("Ese enlace no tiene nada que descargar.")
+        info = entries[0]
+    files = [
+        item
+        for item in Path(folder).iterdir()
+        if item.is_file() and item.suffix.lower() not in (".part", ".ytdl", ".temp")
+    ]
+    if not files:
+        raise CommandError("El sitio no me entregó ningún archivo.")
+    return {
+        "path": max(files, key=lambda item: item.stat().st_mtime),
+        "info": info if isinstance(info, dict) else {},
+    }
+
+
+def _redes_nombre(path: Path, info: dict) -> str:
+    """Nombre limpio para Telegram: sin barras ni caracteres raros."""
+    title = str(info.get("title") or info.get("description") or path.stem)
+    title = " ".join(title.split()).strip(" .")
+    title = re.sub(r"[^\w\-. ()]+", "", title)
+    title = " ".join(title.split())[:80].strip() or "descarga"
+    suffix = path.suffix.lower()
+    if suffix not in REDES_AUDIO | REDES_VIDEO:
+        suffix = "." + str(info.get("ext") or "mp4").lstrip(".")
+    return f"{title}{suffix}"
+
+
+async def _redes_entregar(message, job: DownloadJob, item: dict) -> None:
+    """Manda el archivo (o sus partes) con el título y el autor."""
+    path: Path = item["path"]
+    info: dict = item["info"]
+    size = path.stat().st_size
+    if not size:
+        raise CommandError("El archivo llegó vacío.")
+    if size > REDES_LIMITE * REDES_PARTES:
+        raise CommandError(
+            f"pesa {_oplo_size(size)} y Telegram no me deja pasar de "
+            f"{_oplo_size(REDES_LIMITE * REDES_PARTES)}."
+        )
+    name = _redes_nombre(path, info)
+    suffix = Path(name).suffix.lower()
+    title = str(info.get("title") or Path(name).stem)
+    who = str(
+        info.get("uploader")
+        or info.get("channel")
+        or info.get("creator")
+        or info.get("artist")
+        or ""
+    )
+    site = str(info.get("extractor_key") or info.get("extractor") or "")
+    head = [f"📥 {title[:150]}"]
+    if who:
+        head.append(f"👤 {who[:60]}")
+    head.append("🌐 " + " · ".join(part for part in (site, _oplo_size(size)) if part))
+    caption = "\n".join(head)
+    parts = max(1, -(-size // REDES_LIMITE))
+    job.stage = "Subiendo el archivo a Telegram"
+    with path.open("rb") as handle:
+        for index in range(1, parts + 1):
+            blob = handle.read(REDES_LIMITE)
+            if not blob:
+                break
+            if parts > 1:
+                await message.reply_document(
+                    document=blob,
+                    filename=f"{Path(name).stem}.parte{index}de{parts}{suffix}",
+                    caption=truncate(f"{caption}\nParte {index}/{parts}", 1000),
+                )
+                continue
+            if suffix in REDES_AUDIO:
+                try:
+                    await message.reply_audio(
+                        audio=blob,
+                        filename=name,
+                        caption=truncate(caption, 1000),
+                        title=title[:64],
+                        performer=who[:64] or None,
+                    )
+                    continue
+                except TelegramError:
+                    pass
+            if suffix in REDES_VIDEO:
+                try:
+                    await message.reply_video(
+                        video=blob,
+                        filename=name,
+                        caption=truncate(caption, 1000),
+                        supports_streaming=True,
+                    )
+                    continue
+                except TelegramError:
+                    pass
+            await message.reply_document(
+                document=blob, filename=name, caption=truncate(caption, 1000)
+            )
+
+
+async def _redes_descargar(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, plataforma: str
+) -> None:
+    """Tronco común de /descargar y de los atajos por plataforma."""
+    etiqueta = REDES_PLATAFORMAS[plataforma][1]
+    usage = f"/{plataforma} <enlace>"
+    if plataforma == "descargar":
+        usage = "/descargar <enlace>\n\n" + REDES_AYUDA
+    raw = require_args(context, usage)
+    link = raw.strip().split()[0]
+    if not re.match(r"^[a-z][a-z0-9+.-]*://", link, re.I):
+        link = "https://" + link.lstrip("/")
+    if plataforma != "descargar":
+        host = _redes_host(link)
+        dominios = REDES_PLATAFORMAS[plataforma][0]
+        if not any(host == d or host.endswith("." + d) for d in dominios):
+            raise CommandError(
+                f"Ese enlace no es de {etiqueta}. Para cualquier otro sitio "
+                "usa /descargar."
+            )
+    message = update.effective_message
+    try:
+        async with download_task(update, f"{etiqueta} · descarga") as job:
+            with tempfile.TemporaryDirectory(prefix="redes-") as folder:
+                item = await asyncio.to_thread(_redes_bajar, link, folder, job)
+                _dl_check(job)
+                await _redes_entregar(message, job, item)
+    except DownloadCancelled:
+        raise
+    except CommandError as exc:
+        if plataforma == "discord":
+            raise CommandError(
+                f"{exc}\n\n💡 De Discord solo puedo bajar archivos con enlace "
+                "directo (cdn.discordapp.com o media.discordapp.net): los "
+                "canales piden sesión."
+            ) from exc
+        raise
+
+
+async def cmd_descargar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _redes_descargar(update, context, "descargar")
+
+
+async def cmd_reddit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _redes_descargar(update, context, "reddit")
+
+
+async def cmd_discord(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _redes_descargar(update, context, "discord")
+
+
+async def cmd_x(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _redes_descargar(update, context, "x")
+
+
+async def cmd_threads(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _redes_descargar(update, context, "threads")
+
+
+async def cmd_vimeo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _redes_descargar(update, context, "vimeo")
+
+
+async def cmd_twitch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _redes_descargar(update, context, "twitch")
+
+
+async def cmd_soundcloud(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _redes_descargar(update, context, "soundcloud")
+
+
+async def cmd_dailymotion(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _redes_descargar(update, context, "dailymotion")
+
+
+async def cmd_rumble(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _redes_descargar(update, context, "rumble")
+
+
+async def cmd_bilibili(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _redes_descargar(update, context, "bilibili")
+
+
 HANDLERS = {
     "start": cmd_start,
     "menu": cmd_menu,
@@ -8845,6 +9214,17 @@ HANDLERS = {
     "humanizar": cmd_humanizar,
     "tourl": cmd_tourl,
     "captura": cmd_captura,
+    "descargar": cmd_descargar,
+    "reddit": cmd_reddit,
+    "discord": cmd_discord,
+    "x": cmd_x,
+    "threads": cmd_threads,
+    "vimeo": cmd_vimeo,
+    "twitch": cmd_twitch,
+    "soundcloud": cmd_soundcloud,
+    "dailymotion": cmd_dailymotion,
+    "rumble": cmd_rumble,
+    "bilibili": cmd_bilibili,
     "ia": cmd_ia,
     "deepai": cmd_deepai,
     "tts": cmd_tts,

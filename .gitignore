@@ -1,6 +1,9 @@
 # Token del bot: nunca se sube al repo
 token.txt
 
+# Cookies opcionales para las descargas (nunca se suben al repo)
+cookies.txt
+
 # Python
 __pycache__/
 *.py[cod]
