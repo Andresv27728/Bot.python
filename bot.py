@@ -84,7 +84,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.42"
+VERSION = "3.43"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -137,6 +137,9 @@ USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
+# Wikipedia y MusicBrainz piden un User-Agent propio con forma de contacto:
+# con el de un navegador genérico responden 429 o 503 por «automatizado».
+BOT_UA = f"BotPython/{VERSION} (https://github.com/Andresv27728/Bot.python)"
 
 # (comando, argumentos para la ayuda, descripción para el menú de Telegram)
 COMMANDS: list[tuple[str, str, str]] = [
@@ -360,11 +363,11 @@ def _build_url(url: str, params: dict | None) -> str:
     return f"{url}{separator}{urlencode(clean)}"
 
 
-def _http_get(url: str, accept: str) -> bytes:
+def _http_get(url: str, accept: str, ua: str | None = None) -> bytes:
     request = Request(
         url,
         headers={
-            "User-Agent": USER_AGENT,
+            "User-Agent": ua or USER_AGENT,
             "Accept": accept,
             "Accept-Language": "es,en;q=0.8",
         },
@@ -373,14 +376,23 @@ def _http_get(url: str, accept: str) -> bytes:
         return response.read()
 
 
-async def http_json(url: str, params: dict | None = None) -> object:
-    raw = await asyncio.to_thread(_http_get, _build_url(url, params), "application/json")
+async def http_json(
+    url: str, params: dict | None = None, ua: str | None = None
+) -> object:
+    raw = await asyncio.to_thread(
+        _http_get, _build_url(url, params), "application/json", ua
+    )
     return json.loads(raw.decode("utf-8", "replace"))
 
 
-async def http_text(url: str, params: dict | None = None) -> str:
+async def http_text(
+    url: str, params: dict | None = None, ua: str | None = None
+) -> str:
     raw = await asyncio.to_thread(
-        _http_get, _build_url(url, params), "application/json, text/html;q=0.9, */*;q=0.8"
+        _http_get,
+        _build_url(url, params),
+        "application/json, text/html;q=0.9, */*;q=0.8",
+        ua,
     )
     return raw.decode("utf-8", "replace")
 
@@ -1221,31 +1233,78 @@ async def cmd_noticias(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 # --------------------------------------------------------------------------
 # Wikipedia
 # --------------------------------------------------------------------------
+async def wiki_api(url: str, params: dict | None = None) -> object:
+    """Petición a Wikipedia con el User-Agent que pide y reintentos si limita."""
+    for intento in range(3):
+        try:
+            return await http_json(url, params, ua=BOT_UA)
+        except HTTPError as exc:
+            if intento == 2 or getattr(exc, "code", None) not in (429, 503):
+                raise
+            await asyncio.sleep(1.5 * (intento + 1))
+    return {}
+
+
+async def wiki_summary(title: str) -> tuple[str, str]:
+    """Extracto y enlace de un artículo; si la API REST falla usa la de acción."""
+    page = quote(title.replace(" ", "_"), safe="")
+    link = f"https://es.wikipedia.org/wiki/{page}"
+    try:
+        summary = await wiki_api(
+            f"https://es.wikipedia.org/api/rest_v1/page/summary/{page}"
+        )
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+        summary = {}
+    summary = summary if isinstance(summary, dict) else {}
+    link = (
+        ((summary.get("content_urls") or {}).get("desktop") or {})
+    ).get("page") or link
+    extract = str(summary.get("extract") or "").strip()
+    if extract:
+        return extract, link
+    try:
+        data = await wiki_api(
+            "https://es.wikipedia.org/w/api.php",
+            {
+                "action": "query",
+                "prop": "extracts",
+                "exintro": 1,
+                "explaintext": 1,
+                "redirects": 1,
+                "titles": title,
+                "format": "json",
+            },
+        )
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+        return "", link
+    pages = ((data or {}).get("query") or {}).get("pages") or {}
+    for entry in pages.values():
+        extract = str(entry.get("extract") or "").strip()
+        if extract:
+            return extract, link
+    return "", link
+
+
 async def wiki_report(query: str) -> str:
-    search = await http_json(
-        "https://es.wikipedia.org/w/api.php",
-        {
-            "action": "query",
-            "list": "search",
-            "srsearch": query,
-            "format": "json",
-            "srlimit": 1,
-        },
-    )
+    try:
+        search = await wiki_api(
+            "https://es.wikipedia.org/w/api.php",
+            {
+                "action": "query",
+                "list": "search",
+                "srsearch": query,
+                "format": "json",
+                "srlimit": 1,
+            },
+        )
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+        search = {}
     hits = (((search or {}).get("query") or {}).get("search")) or []
     if not hits:
         raise CommandError(f"No encontré nada sobre «{query}» en Wikipedia.")
     title = hits[0]["title"]
-    page = quote(title.replace(" ", "_"), safe="")
-    try:
-        summary = await http_json(f"https://es.wikipedia.org/api/rest_v1/page/summary/{page}")
-    except HTTPError:
-        summary = {}
-    extract = (summary or {}).get("extract") or f"Artículo: {title}"
-    link = (
-        ((summary or {}).get("content_urls") or {}).get("desktop") or {}
-    ).get("page") or f"https://es.wikipedia.org/wiki/{page}"
-    return f"📚 {title}\n\n{truncate(extract, 1500)}\n\n🔗 {link}"
+    extract, link = await wiki_summary(title)
+    return f"📚 {title}\n\n{truncate(extract or f'Artículo: {title}', 1500)}\n\n🔗 {link}"
 
 
 async def cmd_wiki(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2100,36 +2159,71 @@ async def cmd_aire(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(truncate(await air_report(city)))
 
 
+async def paises_lista() -> object:
+    """Lista de países; se cachea un día y se reintenta si el servicio limita."""
+    for intento in range(3):
+        try:
+            return await http_json(
+                "https://countriesnow.space/api/v0.1/countries/info",
+                {"returns": "capital,currency,flag"},
+            )
+        except HTTPError as exc:
+            if intento == 2 or getattr(exc, "code", None) not in (429, 503):
+                raise
+            await asyncio.sleep(1.5 * (intento + 1))
+    return {}
+
+
 async def country_report(name: str) -> str:
-    data = await http_json(
-        "https://countriesnow.space/api/v0.1/countries/info",
-        {"returns": "capital,currency,flag"},
-    )
+    data = await cached("paises:info", 86400, paises_lista)
     rows = (data.get("data") or []) if isinstance(data, dict) else []
-    query = fold(name)
-    match = next((row for row in rows if fold(str(row.get("name"))) == query), None)
+    if not rows:
+        raise CommandError(
+            "La lista de países no respondió ahora mismo. Prueba otra vez en un minuto."
+        )
+
+    def buscar(texto: str) -> dict | None:
+        clave = fold(texto)
+        if not clave:
+            return None
+        return next(
+            (row for row in rows if fold(str(row.get("name"))) == clave), None
+        ) or next(
+            (row for row in rows if clave in fold(str(row.get("name")))), None
+        )
+
+    match = buscar(name)
+    ingles = ""
     if match is None:
-        match = next((row for row in rows if query in fold(str(row.get("name")))), None)
+        # La lista viene en inglés: «Japón», «España» o «Alemania» se traducen.
+        try:
+            ingles = await translate(name, "es", "en")
+        except (CommandError, HTTPError, URLError, TimeoutError, OSError, ValueError):
+            ingles = ""
+        match = buscar(ingles) if ingles else None
     if match is None:
         raise CommandError(
-            f"No encontré el país «{name}». Prueba con el nombre en inglés "
-            "(Peru, United States, Japan…)."
+            f"No encontré el país «{name}». Prueba con otro nombre, "
+            "ej. /pais Colombia, /pais Japón, /pais Estados Unidos."
         )
+    titulo = str(match.get("name") or name)
+    cabecera = f"🌍 {titulo}"
+    if ingles and fold(ingles) != fold(name):
+        cabecera = f"🌍 {name.strip().title()} ({titulo})"
     lines = [
-        f"🌍 {match.get('name')}",
+        cabecera,
         f"🏛 Capital: {match.get('capital') or '?'}",
         f"💵 Moneda: {match.get('currency') or '?'}",
     ]
-    try:
-        summary = await http_json(
-            "https://es.wikipedia.org/api/rest_v1/page/summary/"
-            + quote(str(match.get("name")).replace(" ", "_"), safe="")
-        )
-        extract = (summary or {}).get("extract")
+    extract = ""
+    for candidato in (name.strip(), titulo):
+        if not candidato:
+            continue
+        extract, _ = await wiki_summary(candidato)
         if extract:
-            lines.extend(["", truncate(extract, 800)])
-    except (HTTPError, URLError, TimeoutError, OSError):
-        pass
+            break
+    if extract:
+        lines.extend(["", truncate(extract, 800)])
     if match.get("flag"):
         lines.append(f"\n🏳 {match['flag']}")
     return "\n".join(lines)
@@ -3460,10 +3554,27 @@ async def cmd_producto(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.effective_message.reply_text(truncate(text))
 
 
+async def musicbrainz_json(params: dict) -> object:
+    """MusicBrainz responde 503 cuando anda saturado: se reintenta con espera."""
+    for intento in range(3):
+        try:
+            return await http_json(
+                "https://musicbrainz.org/ws/2/artist/", params, ua=BOT_UA
+            )
+        except HTTPError as exc:
+            if getattr(exc, "code", None) not in (429, 503):
+                raise
+            if intento == 2:
+                raise CommandError(
+                    "MusicBrainz está saturado ahora mismo. Prueba otra vez en un minuto."
+                ) from exc
+            await asyncio.sleep(2 + intento)
+    return {}
+
+
 async def music_report(query: str) -> str:
-    data = await http_json(
-        "https://musicbrainz.org/ws/2/artist/",
-        {"query": f"artist:{query}", "fmt": "json", "limit": 1},
+    data = await musicbrainz_json(
+        {"query": f"artist:{query}", "fmt": "json", "limit": 1}
     )
     artists = (data.get("artists") or []) if isinstance(data, dict) else []
     if not artists:
