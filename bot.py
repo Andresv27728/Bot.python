@@ -84,7 +84,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.37"
+VERSION = "3.38"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -195,7 +195,7 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("claves", "", "estado de las claves de APIs"),
     ("iss", "", "dónde está la Estación Espacial Internacional"),
     ("arte", " <búsqueda>", "obras de arte del museo de Chicago"),
-    ("poema", " [autor]", "un poema en español al azar (o de un autor)"),
+    ("poema", " [autor]", "poema al azar de la web, traducido al español"),
     ("consejo", "", "un consejo al azar, en inglés y español"),
     ("nombre", " <nombre>", "edad, género y país probables de un nombre"),
     ("feriados", " <código país> [año]", "feriados oficiales (ej. /feriados CO)"),
@@ -2968,29 +2968,327 @@ def _poem_fold(text: str) -> str:
     )
 
 
-def poem_report(author: str | None) -> str:
-    if author:
-        wanted = _poem_fold(author).strip()
-        candidates = [
-            poem
-            for poem in POEMAS
-            if wanted in _poem_fold(poem[1]) or wanted in _poem_fold(poem[0])
-        ]
-        if not candidates:
-            autores = sorted({poem[1] for poem in POEMAS})
-            raise CommandError(
-                f"No tengo poemas de «{author}».\n"
-                f"Prueba con: {', '.join(autores)}."
+# --------------------------------------------------------------------------
+# Poemas de la web: se rastrean varias páginas de poesía (en inglés, francés y
+# español) y todo lo que no venga ya en español se traduce con Google.
+# --------------------------------------------------------------------------
+POEMA_MAX = 2400
+TRADUCTOR_URL = "https://translate.googleapis.com/translate_a/single"
+POETRYDB_URL = "https://poetrydb.org"
+POEMHUNTER_URL = "https://www.poemhunter.com"
+ALMA_URL = "https://www.poemas-del-alma.com"
+FRANCESA_URL = "https://www.poesie-francaise.fr"
+
+IDIOMAS = {
+    "en": "inglés",
+    "fr": "francés",
+    "es": "español",
+    "de": "alemán",
+    "it": "italiano",
+    "pt": "portugués",
+    "nl": "neerlandés",
+    "ru": "ruso",
+    "la": "latín",
+    "ca": "catalán",
+    "gl": "gallego",
+}
+
+# Solo autores de dominio público en las páginas en español y francés.
+ALMA_AUTORES = {
+    "gustavo-adolfo-becquer": "Gustavo Adolfo Bécquer",
+    "antonio-machado": "Antonio Machado",
+    "francisco-de-quevedo": "Francisco de Quevedo",
+    "luis-de-gongora": "Luis de Góngora",
+    "lope-de-vega": "Lope de Vega",
+    "garcilaso-de-la-vega": "Garcilaso de la Vega",
+    "miguel-de-unamuno": "Miguel de Unamuno",
+    "ruben-dario": "Rubén Darío",
+    "sor-juana-ines-de-la-cruz": "Sor Juana Inés de la Cruz",
+    "jose-marti": "José Martí",
+    "juan-ramon-jimenez": "Juan Ramón Jiménez",
+}
+
+FRANCESA_AUTORES = {
+    "victor-hugo": "Victor Hugo",
+    "charles-baudelaire": "Charles Baudelaire",
+    "paul-verlaine": "Paul Verlaine",
+    "arthur-rimbaud": "Arthur Rimbaud",
+    "alfred-de-musset": "Alfred de Musset",
+    "alphonse-de-lamartine": "Alphonse de Lamartine",
+    "theophile-gautier": "Théophile Gautier",
+}
+
+
+def _poem_clean(raw: str) -> str:
+    """Texto de poema desde HTML: conserva los saltos de línea, quita etiquetas."""
+    clean = re.sub(r"<br\s*/?>", "\n", raw or "", flags=re.I)
+    clean = re.sub(r"</p\s*>", "\n", clean, flags=re.I)
+    clean = html.unescape(re.sub(r"<[^>]+>", "", clean))
+    clean = clean.replace("\r\n", "\n").replace("\r", "\n")
+    lines: list[str] = []
+    for line in clean.split("\n"):
+        line = line.strip()
+        if not line and (not lines or not lines[-1]):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def _chunk_text(text: str, limit: int = 1600) -> list[str]:
+    """Parte un texto en trozos que quepan en una llamada al traductor."""
+    chunks: list[str] = []
+    current = ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if len(current) + len(line) > limit and current:
+            chunks.append(current)
+            current = ""
+        current += line
+    if current:
+        chunks.append(current)
+    return chunks or [text]
+
+
+async def traducir_largo(
+    text: str, source: str = "auto", target: str = "es"
+) -> tuple[str, str]:
+    """Traduce textos largos por bloques (Google). Devuelve (texto, idioma)."""
+    piezas: list[str] = []
+    detected = source
+    for chunk in _chunk_text(text):
+        data = await http_json(
+            TRADUCTOR_URL,
+            {"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": chunk},
+        )
+        if not isinstance(data, list) or not data or not isinstance(data[0], list):
+            raise CommandError("El traductor no devolvió nada.")
+        piece = "".join(
+            str(part[0]) for part in data[0] if isinstance(part, list) and part
+        )
+        if chunk.endswith("\n") and piece and not piece.endswith("\n"):
+            piece += "\n"
+        piezas.append(piece)
+        if source == "auto" and len(data) > 2 and isinstance(data[2], str):
+            detected = data[2]
+    translated = "".join(piezas).strip()
+    if not translated:
+        raise CommandError("El traductor devolvió un poema vacío.")
+    return translated, detected
+
+
+async def _poema_poetrydb(autor: str | None = None) -> dict:
+    url = (
+        f"{POETRYDB_URL}/author/{quote(autor)}" if autor else f"{POETRYDB_URL}/random/1"
+    )
+    data = await http_json(url)
+    poemas = [
+        item
+        for item in (data if isinstance(data, list) else [])
+        if isinstance(item, dict) and item.get("lines")
+    ]
+    if not poemas:
+        raise CommandError(f"PoetryDB no tiene poemas de «{autor}».")
+    cortos = [
+        item
+        for item in poemas
+        if 60 <= sum(len(str(line)) + 1 for line in item["lines"]) <= 3500
+    ]
+    if cortos:
+        poemas = cortos
+    item = random.choice(poemas)
+    return {
+        "title": strip_html(str(item.get("title") or "Sin título")),
+        "author": strip_html(str(item.get("author") or "Anónimo")),
+        "text": "\n".join(str(line) for line in item.get("lines") or []).strip(),
+        "lang": "en",
+        "source": "PoetryDB",
+    }
+
+
+async def _poema_poemhunter() -> dict:
+    index = await http_text(f"{POEMHUNTER_URL}/poem/random/")
+    links = sorted(set(re.findall(r'href="(/poem/[a-z0-9-]+/)"', index)))
+    if not links:
+        raise CommandError("PoemHunter no me dio enlaces de poemas.")
+    page = await http_text(POEMHUNTER_URL + random.choice(links))
+    for blob in re.findall(
+        r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', page, re.S
+    ):
+        try:
+            data = json.loads(blob)
+        except ValueError:
+            continue
+        items = data.get("@graph") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            items = [data]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            body = _poem_clean(str(item.get("text") or ""))
+            title = strip_html(str(item.get("name") or ""))
+            if body and title:
+                author = (item.get("author") or {}).get("name") or "Anónimo"
+                lang = str(item.get("inLanguage") or "en")[:2]
+                return {
+                    "title": title,
+                    "author": strip_html(str(author)),
+                    "text": body,
+                    "lang": lang,
+                    "source": "poemhunter.com",
+                }
+    raise CommandError("No pude leer el poema en PoemHunter.")
+
+
+async def _poema_alma(slug: str | None = None) -> dict:
+    slug = slug or random.choice(list(ALMA_AUTORES))
+    index = await http_text(f"{ALMA_URL}/{slug}.htm")
+    links = sorted(
+        {
+            link
+            for link in re.findall(r'href="([a-z0-9][a-z0-9-]*\.htm)"', index)
+            if link[:-4] != slug
+        }
+    )
+    if not links:
+        raise CommandError("Poemas del Alma no me dio enlaces de poemas.")
+    page = await http_text(f"{ALMA_URL}/{random.choice(links)}")
+    body = re.search(r'id="contentfont">\s*(<p>.*?</p>)', page, re.S)
+    title = re.search(r"<h1[^>]*>(.*?)</h1>", page, re.S)
+    text = _poem_clean(body.group(1)) if body else ""
+    if not text:
+        raise CommandError("No pude leer el poema en Poemas del Alma.")
+    return {
+        "title": strip_html(title.group(1)) if title else "Sin título",
+        "author": ALMA_AUTORES.get(slug, "Anónimo"),
+        "text": text,
+        "lang": "es",
+        "source": "poemas-del-alma.com",
+    }
+
+
+async def _poema_frances(slug: str | None = None) -> dict:
+    slug = slug or random.choice(list(FRANCESA_AUTORES))
+    index = await http_text(f"{FRANCESA_URL}/poemes-{slug}/")
+    links = sorted(
+        set(
+            re.findall(
+                rf'href="({FRANCESA_URL}/{slug}/poeme-[^"]+\.php)"', index
             )
+        )
+    )
+    if not links:
+        raise CommandError("Poésie Française no me dio enlaces de poemas.")
+    page = await http_text(random.choice(links))
+    article = re.search(r"<article[^>]*>(.*?)</article>", page, re.S)
+    block = article.group(1) if article else page
+    title = re.search(r"<h2[^>]*>(.*?)</h2>", block, re.S)
+    author = re.search(r"<h3[^>]*>(.*?)</h3>", block, re.S)
+    body = re.search(r"<p[^>]*>(.*?)</p>", block, re.S)
+    text = _poem_clean(body.group(1)) if body else ""
+    if not text:
+        raise CommandError("No pude leer el poema en Poésie Française.")
+    title_text = strip_html(title.group(1)).replace("Titre :", "").strip()
+    author_text = strip_html(author.group(1)).replace("Poète :", "").strip()
+    author_text = re.sub(r"\s*\(\d{3,4}-\d{3,4}\)\s*$", "", author_text).strip()
+    return {
+        "title": title_text or "Sin título",
+        "author": author_text or FRANCESA_AUTORES.get(slug, "Anónimo"),
+        "text": text,
+        "lang": "fr",
+        "source": "poesie-francaise.fr",
+    }
+
+
+async def _poema_web() -> dict:
+    fuentes = [_poema_poetrydb, _poema_poemhunter, _poema_alma, _poema_frances]
+    random.shuffle(fuentes)
+    for fuente in fuentes:
+        try:
+            return await fuente()
+        except (CommandError, ValueError, OSError):
+            continue
+    raise CommandError("No pude traer ningún poema de la web. Prueba otra vez.")
+
+
+async def _poema_de_autor(autor: str) -> dict:
+    wanted = fold(autor)
+    locales = [
+        poem
+        for poem in POEMAS
+        if wanted in fold(poem[0]) or wanted in fold(poem[1])
+    ]
+    if locales:
+        title, poet, lines = random.choice(locales)
+        return {
+            "title": title,
+            "author": poet,
+            "text": "\n".join(lines),
+            "lang": "es",
+            "source": "repertorio del bot",
+        }
+    for slug, name in ALMA_AUTORES.items():
+        if wanted in fold(name):
+            return await _poema_alma(slug)
+    for slug, name in FRANCESA_AUTORES.items():
+        if wanted in fold(name):
+            return await _poema_frances(slug)
+    try:
+        return await _poema_poetrydb(autor)
+    except (CommandError, ValueError, OSError) as exc:
+        raise CommandError(
+            f"No encontré poemas de «{autor}».\n"
+            "Prueba con: Dickinson, Whitman, Poe, Blake, Keats, Baudelaire, "
+            "Verlaine, Bécquer, Machado, Quevedo, Góngora, Rubén Darío..."
+        ) from exc
+
+
+async def poem_report(author: str | None) -> str:
+    try:
+        poema = await (_poema_de_autor(author) if author else _poema_web())
+    except (CommandError, ValueError, OSError):
+        if author:
+            raise
+        title, poet, lines = random.choice(POEMAS)
+        return (
+            f"📜 {title}\n✍️ {poet}\n\n"
+            + "\n".join(lines)
+            + "\n\n📚 repertorio local (la web no respondió)"
+        )
+    titulo = poema["title"]
+    texto = poema["text"]
+    idioma = poema["lang"]
+    origen = poema["source"]
+    if len(texto) > POEMA_MAX:
+        texto = texto[:POEMA_MAX].rstrip() + "…"
+    if idioma == "es":
+        nota = f"🇪🇸 en español · {origen}"
     else:
-        candidates = list(POEMAS)
-    title, poet, lines = random.choice(candidates)
-    return f"📜 {title}\n✍️ {poet}\n\n" + "\n".join(lines) + "\n\n📚 poemas en español"
+        try:
+            traducido, detectado = await traducir_largo(texto)
+            texto = traducido
+            if detectado and detectado != "auto":
+                idioma = detectado
+            nota = f"🌐 traducido del {IDIOMAS.get(idioma, idioma)} · {origen}"
+        except (CommandError, ValueError, OSError):
+            nota = f"🌐 en {IDIOMAS.get(idioma, idioma)}, sin traducir · {origen}"
+        else:
+            try:
+                titulo = (await traducir_largo(poema["title"]))[0] or titulo
+            except (CommandError, ValueError, OSError):
+                pass
+    return truncate(
+        f"📜 {titulo}\n✍️ {poema['author']}\n{nota}\n\n{texto}"
+    )
 
 
 async def cmd_poema(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     author = " ".join(context.args).strip() if context.args else None
-    await update.effective_message.reply_text(truncate(poem_report(author)))
+    await update.effective_message.reply_text(truncate(await poem_report(author)))
 
 
 async def advice_report() -> str:
