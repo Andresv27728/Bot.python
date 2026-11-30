@@ -85,7 +85,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.44"
+VERSION = "3.45"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -10134,8 +10134,8 @@ REDES_AYUDA = (
     "Sirve para YouTube, TikTok, Instagram, Facebook, X, Reddit, Discord "
     "(archivos), Vimeo, Twitch, SoundCloud, Dailymotion, Rumble, Bilibili, "
     "Pinterest, Threads… y miles de webs más.\n\n"
-    "Carpetas de Google Drive: paso el enlace y te enseño lo que hay; "
-    "con un número bajo lo que elijas y con «todo» lo que haya dentro.\n\n"
+    "Carpetas de Google Drive: paso el enlace y te enseño lo que hay con "
+    "botones para bajar un archivo concreto o todo, siempre uno por uno.\n\n"
     "Atajos: /reddit /discord /x /threads /vimeo /twitch /soundcloud "
     "/dailymotion /rumble /bilibili\n"
     "Ya dentro: /mp3 /mp4 /tiktok /instagram /facebook /terabox /mediafire."
@@ -10364,7 +10364,12 @@ GDRIVE_MAX_FILES = 10  # archivos que manda de una vez
 GDRIVE_MAX_LIST = 40  # entradas que enseña al listar una carpeta
 GDRIVE_SCAN_FOLDERS = 25  # carpetas que revisa buscando archivos («todo»)
 GDRIVE_SCAN_DEPTH = 4  # niveles que baja en el modo «todo»
+GDRIVE_BOTONES = 10  # botones de archivo/carpeta que caben bajo el listado
+GDRIVE_PAUSA = 2.0  # segundos entre archivo y archivo para no saturar el chat
 GDRIVE_TIMEOUT = 40
+# Cada botón guarda aquí su archivo o carpeta: Telegram no deja meter el
+# identificador de Drive en callback_data (64 bytes) y así no se adivina nada.
+_GDRIVE_PEDIDOS: dict[str, dict] = {}
 GDRIVE_DOMINIOS = (
     "drive.google.com",
     "docs.google.com",
@@ -10551,13 +10556,75 @@ def _gdrive_mensaje(nombre: str, entries: list[dict], folder_id: str) -> str:
     if len(entries) > GDRIVE_MAX_LIST:
         lines.append(f"… y {len(entries) - GDRIVE_MAX_LIST} más")
     lines.append("")
-    lines.append(f"Bajar uno: /descargar {drive_folder_url(folder_id)} <número>")
-    lines.append("Bajar todo lo de dentro: /descargar <enlace> todo")
+    if files:
+        lines.append("👇 Toca abajo el archivo que quieras o «todo» para bajarlos todos.")
+    else:
+        lines.append("👇 Toca abajo la carpeta que quieras abrir.")
+    lines.append(f"También puedes escribirlo: /descargar {drive_folder_url(folder_id)} <número>")
     return truncate("\n".join(lines), 3800)
+
+
+def _gdrive_botones(entries: list[dict], folder_id: str) -> InlineKeyboardMarkup | None:
+    """Botones para un archivo, para abrir una carpeta o para bajarlo todo."""
+    if len(_GDRIVE_PEDIDOS) > 800:
+        _GDRIVE_PEDIDOS.clear()
+    rows: list[list[InlineKeyboardButton]] = []
+    for index, item in enumerate(entries[:GDRIVE_MAX_LIST], 1):
+        if len(rows) >= GDRIVE_BOTONES:
+            break
+        token = uuid.uuid4().hex[:8]
+        _GDRIVE_PEDIDOS[token] = {
+            "kind": "folder" if item["folder"] else "file",
+            "id": item["id"],
+            "name": item["name"],
+        }
+        icon = "📂" if item["folder"] else "📄"
+        rows.append(
+            [InlineKeyboardButton(f"{icon} {index}. {item['name']}"[:64], callback_data=f"gd:{token}")]
+        )
+    if any(not item["folder"] for item in entries):
+        token = uuid.uuid4().hex[:8]
+        _GDRIVE_PEDIDOS[token] = {"kind": "all", "id": folder_id, "name": "todo"}
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "⬇️ Bajar todo lo de dentro", callback_data=f"gd:{token}"
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(rows) if rows else None
 
 
 def drive_folder_url(folder_id: str) -> str:
     return f"https://drive.google.com/drive/folders/{folder_id}"
+
+
+async def _gdrive_mandar(update: Update, files: list[dict], etiqueta: str) -> None:
+    """Manda los archivos uno por uno y con una pausa, para no saturar el chat."""
+    message = update.effective_message
+    total = min(len(files), GDRIVE_MAX_FILES)
+    if len(files) > total:
+        await message.reply_text(
+            f"Esa carpeta tiene {len(files)} archivos; te mando los primeros "
+            f"{total}, uno por uno, y los demás quedan en los botones."
+        )
+    async with download_task(update, etiqueta) as job:
+        with tempfile.TemporaryDirectory(prefix="drive-") as folder:
+            for index, item in enumerate(files[:total], 1):
+                _dl_check(job)
+                job.stage = f"Google Drive · archivo {index}/{total}"
+                path = await asyncio.to_thread(_gdrive_bajar, item, folder, job)
+                _dl_check(job)
+                info = {
+                    "title": path.stem[:150],
+                    "ext": path.suffix.lstrip(".").lower(),
+                    "extractor_key": f"Google Drive · {index}/{total}",
+                }
+                await _redes_entregar(message, job, {"path": path, "info": info})
+                path.unlink(missing_ok=True)
+                if index < total:
+                    job.stage = f"Google Drive · {index}/{total} · siguiente"
+                    await asyncio.sleep(GDRIVE_PAUSA)
 
 
 async def _gdrive_descargar(update: Update, link: str, extra: str) -> None:
@@ -10570,72 +10637,106 @@ async def _gdrive_descargar(update: Update, link: str, extra: str) -> None:
             "completo (drive.google.com/drive/folders/…)."
         )
     kind, ident = part
+    if kind == "file":
+        await _gdrive_mandar(
+            update,
+            [{"id": ident, "name": "", "folder": False}],
+            "Google Drive · archivo",
+        )
+        return
     choice = (extra or "").strip().lower()
+    entries = await asyncio.to_thread(_gdrive_listar, ident)
+    if not entries:
+        raise CommandError(
+            "Esa carpeta está vacía o no es pública (en Drive: Compartir → "
+            "«Cualquier persona con el enlace»)."
+        )
+    if choice in ("todo", "all", "todos", "*"):
+        files = await asyncio.to_thread(_gdrive_hallar, ident)
+        if not files:
+            raise CommandError("No encontré archivos dentro de esa carpeta.")
+        await _gdrive_mandar(update, files, "Google Drive · todo")
+        return
+    if choice:
+        try:
+            picked = entries[int(choice) - 1]
+        except (ValueError, IndexError):
+            raise CommandError(
+                f"Elige un número del 1 al {len(entries)} "
+                "(o «todo» para bajarlo todo)."
+            )
+        if picked["folder"]:
+            inside = await asyncio.to_thread(_gdrive_listar, picked["id"])
+            if not inside:
+                raise CommandError(f"«{picked['name']}» está vacía o no es pública.")
+            await message.reply_text(
+                _gdrive_mensaje(picked["name"], inside, picked["id"]),
+                reply_markup=_gdrive_botones(inside, picked["id"]),
+            )
+            return
+        await _gdrive_mandar(
+            update, [picked], f"Google Drive · {picked['name'][:40]}"
+        )
+        return
+    direct = [item for item in entries if not item["folder"]]
+    if len(entries) == 1 and direct:
+        await _gdrive_mandar(
+            update, direct, f"Google Drive · {direct[0]['name'][:40]}"
+        )
+        return
+    await message.reply_text(
+        _gdrive_mensaje("Carpeta de Google Drive", entries, ident),
+        reply_markup=_gdrive_botones(entries, ident),
+    )
+
+
+async def on_gdrive_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Botón del listado de Drive: abre la carpeta o manda lo elegido."""
+    query = update.callback_query
+    if query is None:
+        return
+    payload = _GDRIVE_PEDIDOS.get((query.data or "")[3:])
+    if not payload:
+        await query.answer(
+            "Ese botón caducó (o el bot se reinició): vuelve a pasar el enlace "
+            "con /descargar.",
+            show_alert=True,
+        )
+        return
+    message = update.effective_message
+    kind = payload["kind"]
     try:
-        async with download_task(update, "Google Drive · descarga") as job:
-            with tempfile.TemporaryDirectory(prefix="drive-") as folder:
-                if kind == "file":
-                    files = [{"id": ident, "name": "", "folder": False}]
-                else:
-                    job.stage = "Leyendo la carpeta de Drive"
-                    entries = await asyncio.to_thread(_gdrive_listar, ident)
-                    if not entries:
-                        raise CommandError(
-                            "Esa carpeta está vacía o no es pública (en Drive: "
-                            "Compartir → «Cualquier persona con el enlace»)."
-                        )
-                    if choice in ("todo", "all", "todos", "*"):
-                        job.stage = "Buscando los archivos dentro"
-                        files = await asyncio.to_thread(_gdrive_hallar, ident)
-                        if not files:
-                            raise CommandError("No encontré archivos dentro de esa carpeta.")
-                    elif choice:
-                        try:
-                            picked = entries[int(choice) - 1]
-                        except (ValueError, IndexError):
-                            raise CommandError(
-                                f"Elige un número del 1 al {len(entries)} "
-                                "(o «todo» para bajarlo todo)."
-                            )
-                        if not picked["folder"]:
-                            files = [picked]
-                        else:
-                            job.stage = f"Abriendo {picked['name'][:50]}"
-                            inside = await asyncio.to_thread(_gdrive_listar, picked["id"])
-                            files = [item for item in inside if not item["folder"]]
-                            if not files:
-                                await message.reply_text(
-                                    _gdrive_mensaje(picked["name"], inside, picked["id"])
-                                )
-                                return
-                    else:
-                        files = [item for item in entries if not item["folder"]]
-                        if not files:
-                            await message.reply_text(
-                                _gdrive_mensaje("Carpeta de Google Drive", entries, ident)
-                            )
-                            return
-                total = min(len(files), GDRIVE_MAX_FILES)
-                if len(files) > GDRIVE_MAX_FILES:
-                    await message.reply_text(
-                        f"Esa carpeta tiene {len(files)} archivos; te mando los "
-                        f"primeros {GDRIVE_MAX_FILES}. Pide «todo» o elige un "
-                        "número para el resto."
-                    )
-                for index, item in enumerate(files[:GDRIVE_MAX_FILES], 1):
-                    _dl_check(job)
-                    job.stage = f"Google Drive · archivo {index}/{total}"
-                    path = await asyncio.to_thread(_gdrive_bajar, item, folder, job)
-                    _dl_check(job)
-                    info = {
-                        "title": path.stem[:150],
-                        "ext": path.suffix.lstrip(".").lower(),
-                        "extractor_key": f"Google Drive · {index}/{total}",
-                    }
-                    await _redes_entregar(message, job, {"path": path, "info": info})
-                    path.unlink(missing_ok=True)
+        if kind == "folder":
+            await query.answer("📂 Abriendo la carpeta…")
+            inside = await asyncio.to_thread(_gdrive_listar, payload["id"])
+            if not inside:
+                await message.reply_text(
+                    "Esa carpeta está vacía o no es pública (en Drive: "
+                    "Compartir → «Cualquier persona con el enlace»)."
+                )
+                return
+            await message.reply_text(
+                _gdrive_mensaje(payload["name"], inside, payload["id"]),
+                reply_markup=_gdrive_botones(inside, payload["id"]),
+            )
+            return
+        await query.answer("⬇️ Preparando la descarga…")
+        if kind == "all":
+            files = await asyncio.to_thread(_gdrive_hallar, payload["id"])
+            if not files:
+                await message.reply_text("No encontré archivos dentro de esa carpeta.")
+                return
+            await _gdrive_mandar(update, files, "Google Drive · todo")
+            return
+        await _gdrive_mandar(
+            update,
+            [{"id": payload["id"], "name": payload["name"], "folder": False}],
+            f"Google Drive · {payload['name'][:40]}",
+        )
     except DownloadCancelled:
-        raise
+        return
+    except CommandError as exc:
+        await message.reply_text(f"⚠️ {exc}")
 
 
 async def _redes_descargar(
@@ -10906,6 +11007,7 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(on_reminder_callback, pattern=r"^rm:"))
     application.add_handler(CallbackQueryHandler(on_download_callback, pattern=r"^dl:"))
     application.add_handler(CallbackQueryHandler(on_oplo_send, pattern=r"^op:"))
+    application.add_handler(CallbackQueryHandler(on_gdrive_callback, pattern=r"^gd:"))
     application.add_handler(InlineQueryHandler(on_inline))
 
 
