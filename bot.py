@@ -85,7 +85,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.51"
+VERSION = "3.52"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -9195,7 +9195,7 @@ OPLOVERZ_QUALITIES = ("720p", "1080p", "480p", "360p")
 OPLOVERZ_HOST_ORDER = ("FILEDON", "BUZZ", "GD", "AKIRA")
 # Servidores desde los que el bot puede bajar el archivo en vez de solo dar el enlace
 OPLOVERZ_SEND_HOSTS = ("filedon.co", "pixeldrain.com")
-OPLOVERZ_SEND_LIMIT = 45 * 1024 * 1024  # máximo que acepta Telegram por mensaje
+OPLOVERZ_SEND_LIMIT = 2000 * 1024 * 1024  # tope de Telegram: 2 GB por archivo
 OPLOVERZ_BUTTONS = 10  # botones de descarga por respuesta
 _OPLOVERZ_CACHE: dict[str, tuple[str, str, float]] = {}
 _OPLOVERZ_SEND: dict[str, dict] = {}
@@ -9612,7 +9612,7 @@ def _oplo_download(direct: str, path: Path, job: DownloadJob, size: int = 0) -> 
 
 
 async def _oplo_deliver(message, job: DownloadJob, payload: dict) -> None:
-    """Baja el archivo elegido y lo manda (en partes si pasa de 45 MB)."""
+    """Baja el archivo elegido y lo manda entero (Telegram acepta hasta 2 GB)."""
     job.stage = f"Pidiendo el enlace a {_oplo_host('', payload['url'])}"
     direct, name, size = await asyncio.to_thread(_oplo_direct, payload["url"])
     job.stage = "Descargando el archivo"
@@ -9620,43 +9620,32 @@ async def _oplo_deliver(message, job: DownloadJob, payload: dict) -> None:
         path = Path(folder) / "archivo"
         total = await asyncio.to_thread(_oplo_download, direct, path, job, size)
         job.begin()
-        parts = max(1, -(-total // OPLOVERZ_SEND_LIMIT))
+        if total > OPLOVERZ_SEND_LIMIT:
+            raise CommandError(
+                f"Pesa {_oplo_size(total)} y Telegram no deja pasar de "
+                f"{_oplo_size(OPLOVERZ_SEND_LIMIT)} por archivo."
+            )
         suffix = Path(name).suffix or Path(urlsplit(direct).path).suffix or ".mp4"
-        stem = re.sub(r"[^\w.\- ]+", "", Path(name).stem)[:60] or "oploverz"
         human = _oplo_size(total)
-        caption_start = f"🎬 {payload['title']} · {payload['label']}"
-        with path.open("rb") as handle:
-            for index in range(1, parts + 1):
-                blob = handle.read(OPLOVERZ_SEND_LIMIT)
-                if not blob:
-                    break
-                if parts > 1:
-                    caption = truncate(
-                        f"{caption_start}\nParte {index}/{parts} · {human} en total\n"
-                        "Junta las partes con 7-Zip (o «cat»).",
-                        1000,
-                    )
-                    await message.reply_document(
-                        document=blob,
-                        filename=f"{stem}.parte{index}de{parts}{suffix}",
+        caption = truncate(
+            f"🎬 {payload['title']} · {payload['label']}\n📁 {name}\n📏 {human}", 1000
+        )
+        job.stage = "Subiendo el archivo a Telegram"
+        try:
+            if suffix.lower() in (".mp4", ".m4v", ".mov"):
+                try:
+                    await message.reply_video(
+                        video=path,
+                        filename=name,
                         caption=caption,
+                        supports_streaming=True,
                     )
-                    continue
-                caption = truncate(f"{caption_start}\n📁 {name}\n📏 {human}", 1000)
-                if suffix.lower() in (".mp4", ".m4v", ".mov"):
-                    try:
-                        await message.reply_video(
-                            video=blob,
-                            filename=name,
-                            caption=caption,
-                            supports_streaming=True,
-                        )
-                        continue
-                    except TelegramError:
-                        pass
-                await message.reply_document(
-                    document=blob, filename=name, caption=caption
-                )
+                    return
+                except TelegramError:
+                    pass
+            await message.reply_document(document=path, filename=name, caption=caption)
+        except TelegramError as exc:
+            raise _redes_rechazo(total, exc) from exc
 
 
 async def on_oplo_send(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -9836,7 +9825,7 @@ async def cmd_oploverz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         lines.extend(
             [
                 "",
-                "👇 Toca un botón y te mando el archivo. Si pasa de 45 MB "
+                "👇 Toca un botón y te mando el archivo entero (hasta 2 GB) "
                 "(lo que deja Telegram) va en partes para unirlas.",
             ]
         )
@@ -10173,10 +10162,10 @@ async def _threads_descargar(update: Update, link: str) -> None:
 # --------------------------------------------------------------------------
 # Descargas de redes sociales con yt-dlp
 # Una sola tubería para todas las plataformas: yt-dlp resuelve el enlace, se
-# baja el archivo a disco (para no llenar la memoria) y se manda al chat, en
-# trozos de 45 MB si hace falta, igual que hace /oploverz.
+# baja el archivo a disco (para no llenar la memoria) y se manda entero al
+# chat, con el tope de 2 GB por archivo que pone Telegram.
 # --------------------------------------------------------------------------
-REDES_LIMITE = 45 * 1024 * 1024  # máximo que acepta Telegram por mensaje
+REDES_LIMITE = 2000 * 1024 * 1024  # tope de Telegram: 2 GB por archivo
 REDES_ESPERA = 30  # segundos sin respuesta antes de rendirse
 # Opcional: si dejas un cookies.txt junto a bot.py, se usa para las webs que
 # piden sesión (Instagram, X, Vimeo, YouTube…). Sin él todo sigue funcionando.
@@ -10231,6 +10220,20 @@ def _redes_modulo():
             "y reinicia el bot."
         ) from exc
     return yt_dlp
+
+
+def _redes_rechazo(size: int, exc: TelegramError) -> CommandError:
+    """Traduce el rechazo de Telegram por tamaño del archivo."""
+    texto = str(exc).lower()
+    if any(
+        parte in texto
+        for parte in ("too large", "too big", "file is too big", "entity too large")
+    ):
+        return CommandError(
+            f"Telegram rechazó subir {_oplo_size(size)}. La API en la nube de bots "
+            "corta en 50 MB; con un servidor local de Bot API el tope son 2 GB."
+        )
+    return CommandError(f"Telegram no aceptó el archivo: {exc}")
 
 
 def _redes_host(url: str) -> str:
@@ -10383,46 +10386,43 @@ async def _redes_entregar(message, job: DownloadJob, item: dict) -> None:
         head.append(f"👤 {who[:60]}")
     head.append("🌐 " + " · ".join(part for part in (site, _oplo_size(size)) if part))
     caption = "\n".join(head)
-    parts = max(1, -(-size // REDES_LIMITE))
+    if size > REDES_LIMITE:
+        raise CommandError(
+            f"Pesa {_oplo_size(size)} y Telegram no deja pasar de "
+            f"{_oplo_size(REDES_LIMITE)} por archivo."
+        )
     job.stage = "Subiendo el archivo a Telegram"
-    with path.open("rb") as handle:
-        for index in range(1, parts + 1):
-            blob = handle.read(REDES_LIMITE)
-            if not blob:
-                break
-            if parts > 1:
-                await message.reply_document(
-                    document=blob,
-                    filename=f"{Path(name).stem}.parte{index}de{parts}{suffix}",
-                    caption=truncate(f"{caption}\nParte {index}/{parts}", 1000),
+    # Se manda el archivo entero desde el disco: nada de trocear ni de cargarlo
+    # en memoria (python-telegram-bot lo transmite por streaming).
+    try:
+        if suffix in REDES_AUDIO:
+            try:
+                await message.reply_audio(
+                    audio=path,
+                    filename=name,
+                    caption=truncate(caption, 1000),
+                    title=title[:64],
+                    performer=who[:64] or None,
                 )
-                continue
-            if suffix in REDES_AUDIO:
-                try:
-                    await message.reply_audio(
-                        audio=blob,
-                        filename=name,
-                        caption=truncate(caption, 1000),
-                        title=title[:64],
-                        performer=who[:64] or None,
-                    )
-                    continue
-                except TelegramError:
-                    pass
-            if suffix in REDES_VIDEO:
-                try:
-                    await message.reply_video(
-                        video=blob,
-                        filename=name,
-                        caption=truncate(caption, 1000),
-                        supports_streaming=True,
-                    )
-                    continue
-                except TelegramError:
-                    pass
-            await message.reply_document(
-                document=blob, filename=name, caption=truncate(caption, 1000)
-            )
+                return
+            except TelegramError:
+                pass
+        if suffix in REDES_VIDEO:
+            try:
+                await message.reply_video(
+                    video=path,
+                    filename=name,
+                    caption=truncate(caption, 1000),
+                    supports_streaming=True,
+                )
+                return
+            except TelegramError:
+                pass
+        await message.reply_document(
+            document=path, filename=name, caption=truncate(caption, 1000)
+        )
+    except TelegramError as exc:
+        raise _redes_rechazo(size, exc) from exc
 
 
 # --------------------------------------------------------------------------
