@@ -44,6 +44,7 @@ import tempfile
 import time
 import unicodedata
 import uuid
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -84,7 +85,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.43"
+VERSION = "3.44"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -235,7 +236,7 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("oploverz", " <anime> [ep12]", "busca un anime en Oploverz y te manda el archivo"),
     ("tourl", " <url>", "sube un archivo y devuelve enlaces"),
     ("captura", " <url>", "captura de pantalla de una web"),
-    ("descargar", " <enlace>", "descarga de casi cualquier red social o web"),
+    ("descargar", " <enlace> [número|todo]", "descarga de redes, webs y carpetas de Drive"),
     ("reddit", " <enlace>", "descarga el vídeo de un post de Reddit"),
     ("discord", " <enlace>", "descarga un archivo de Discord"),
     ("x", " <enlace>", "descarga el vídeo de un tuit de X (Twitter)"),
@@ -10133,6 +10134,8 @@ REDES_AYUDA = (
     "Sirve para YouTube, TikTok, Instagram, Facebook, X, Reddit, Discord "
     "(archivos), Vimeo, Twitch, SoundCloud, Dailymotion, Rumble, Bilibili, "
     "Pinterest, Threads… y miles de webs más.\n\n"
+    "Carpetas de Google Drive: paso el enlace y te enseño lo que hay; "
+    "con un número bajo lo que elijas y con «todo» lo que haya dentro.\n\n"
     "Atajos: /reddit /discord /x /threads /vimeo /twitch /soundcloud "
     "/dailymotion /rumble /bilibili\n"
     "Ya dentro: /mp3 /mp4 /tiktok /instagram /facebook /terabox /mediafire."
@@ -10351,6 +10354,290 @@ async def _redes_entregar(message, job: DownloadJob, item: dict) -> None:
             )
 
 
+# --------------------------------------------------------------------------
+# Google Drive: carpetas y archivos públicos, sin clave de API
+# Drive no tiene una API abierta sin OAuth, así que se usa la vista incrustada
+# de carpeta (embeddedfolderview), que entrega el listado en HTML, y el enlace
+# de descarga directa (drive.usercontent.google.com).
+# --------------------------------------------------------------------------
+GDRIVE_MAX_FILES = 10  # archivos que manda de una vez
+GDRIVE_MAX_LIST = 40  # entradas que enseña al listar una carpeta
+GDRIVE_SCAN_FOLDERS = 25  # carpetas que revisa buscando archivos («todo»)
+GDRIVE_SCAN_DEPTH = 4  # niveles que baja en el modo «todo»
+GDRIVE_TIMEOUT = 40
+GDRIVE_DOMINIOS = (
+    "drive.google.com",
+    "docs.google.com",
+    "drive.usercontent.google.com",
+)
+GDRIVE_ID = re.compile(r"/(?:folders|file/d)/([A-Za-z0-9_-]{10,})")
+
+
+def _gdrive_es(url: str) -> bool:
+    host = _redes_host(url)
+    return any(host == d or host.endswith("." + d) for d in GDRIVE_DOMINIOS)
+
+
+def _gdrive_parte(url: str) -> tuple[str, str] | None:
+    """(«folder» o «file», id) de un enlace de Drive, o None."""
+    path = urlsplit(url).path or ""
+    found = GDRIVE_ID.search(path)
+    if found:
+        return ("folder" if "/folders/" in path else "file"), found.group(1)
+    query = parse_qs(urlsplit(url).query)
+    ident = (query.get("id") or [""])[0]
+    if re.fullmatch(r"[A-Za-z0-9_-]{10,}", ident):
+        return "file", ident
+    return None
+
+
+def _gdrive_listar(folder_id: str) -> list[dict]:
+    """Entradas de una carpeta pública: id, nombre y si es carpeta."""
+    url = f"https://drive.google.com/embeddedfolderview?id={quote(folder_id)}#list"
+    headers = {"User-Agent": USER_AGENT, "Referer": "https://drive.google.com/"}
+    status, body, _ = _fetch_url(url, "text/html", GDRIVE_TIMEOUT, extra_headers=headers)
+    if status != 200 or not body:
+        raise CommandError(f"Drive respondió HTTP {status} al abrir esa carpeta.")
+    page = body.decode("utf-8", "replace")
+    entries: list[dict] = []
+    for block in page.split('<div class="flip-entry"')[1:]:
+        ident = re.search(r'id="entry-([^"]+)"', block)
+        title = re.search(r'class="flip-entry-title">([^<]*)<', block)
+        href = re.search(r'<a href="([^"]+)"', block)
+        if not ident or not title:
+            continue
+        entries.append(
+            {
+                "id": ident.group(1),
+                "name": html.unescape(title.group(1)).strip() or "sin nombre",
+                "folder": bool(href and "/folders/" in href.group(1)),
+            }
+        )
+    return entries
+
+
+def _gdrive_hallar(folder_id: str) -> list[dict]:
+    """Archivos de una carpeta bajando por sus subcarpetas, con tope."""
+    pending: list[tuple[str, int]] = [(folder_id, 0)]
+    files: list[dict] = []
+    visited = 0
+    while pending and visited < GDRIVE_SCAN_FOLDERS and len(files) < GDRIVE_MAX_FILES:
+        current, level = pending.pop(0)
+        visited += 1
+        try:
+            entries = _gdrive_listar(current)
+        except CommandError:
+            continue
+        for item in entries:
+            if item["folder"]:
+                if level < GDRIVE_SCAN_DEPTH:
+                    pending.append((item["id"], level + 1))
+            else:
+                files.append(item)
+    return files
+
+
+def _gdrive_nombre(name: str) -> str:
+    """Nombre apto para disco y para Telegram."""
+    clean = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", name or "")
+    clean = " ".join(clean.split()).strip(" .")
+    return clean[:90] or "archivo"
+
+
+def _gdrive_cd_name(header: str) -> str:
+    """Nombre que anuncia Drive en Content-Disposition."""
+    found = re.search(r"filename\*=UTF-8''([^;]+)", header or "", re.I)
+    if found:
+        return unquote(found.group(1).strip())
+    found = re.search(r'filename="?([^";]+)"?', header or "", re.I)
+    return found.group(1).strip() if found else ""
+
+
+def _gdrive_extension(path: Path) -> str:
+    """Extensión para nombres sin ella: un EPUB es un ZIP con «mimetype».
+
+    «1. Respira» engaña a Path, que toma «. Respira» por extensión, así que
+    solo se acepta un sufijo corto y sin espacios.
+    """
+    if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", path.suffix):
+        return ""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            if archive.namelist()[:1] == ["mimetype"]:
+                return ".epub"
+    except (zipfile.BadZipFile, OSError):
+        return ""
+    return ""
+
+
+def _gdrive_error(page: str) -> str:
+    """Traduce la página que Drive manda en vez del archivo."""
+    low = (page or "").lower()
+    if "quota" in low or "too many users" in low:
+        return (
+            "Drive dice que se superó la cuota de descargas de ese archivo; "
+            "prueba más tarde."
+        )
+    if "request access" in low or "sign in" in low or "iniciar sesión" in low:
+        return (
+            "ese archivo no es público: en Drive usa Compartir → "
+            "«Cualquier persona con el enlace»."
+        )
+    return "Drive devolvió una página en vez del archivo (¿es público?)."
+
+
+def _gdrive_bajar(item: dict, folder: str, job: DownloadJob) -> Path:
+    """Baja un archivo público de Drive al disco, con progreso."""
+    raw_name = (item.get("name") or "").strip()
+    ident = quote(item["id"], safe="")
+    bases = (
+        f"https://drive.usercontent.google.com/download?id={ident}&export=download&confirm=t",
+        f"https://drive.google.com/uc?export=download&id={ident}&confirm=t",
+    )
+    headers = {"User-Agent": USER_AGENT, "Referer": "https://drive.google.com/"}
+    job.stage = f"Descargando {(raw_name or 'el archivo')[:50]}"
+    problem = ""
+    for url in bases:
+        target = Path(folder) / _gdrive_nombre(raw_name or item["id"])
+        try:
+            request = Request(url, headers=headers)
+            with urlopen(request, timeout=GDRIVE_TIMEOUT) as response:
+                kind = (response.headers.get("Content-Type") or "").lower()
+                if "text/html" in kind:
+                    problem = _gdrive_error(response.read(300000).decode("utf-8", "replace"))
+                    continue
+                if not raw_name:
+                    announced = _gdrive_cd_name(
+                        response.headers.get("Content-Disposition") or ""
+                    )
+                    raw_name = announced or item["id"]
+                    target = Path(folder) / _gdrive_nombre(raw_name)
+                total = int(response.headers.get("Content-Length") or 0)
+                done = 0
+                with target.open("wb") as handle:
+                    while True:
+                        if job.cancelled:
+                            raise DownloadCancelled("Descarga cancelada ⛔️")
+                        chunk = response.read(512 * 1024)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        done += len(chunk)
+                        job.track(done, total)
+        except DownloadCancelled:
+            raise
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+            problem = f"Drive no dejó bajar el archivo ({exc})."
+            continue
+        if target.is_file() and target.stat().st_size:
+            extension = _gdrive_extension(target)
+            if extension:
+                renamed = target.with_name(target.name + extension)
+                target.replace(renamed)
+                target = renamed
+            return target
+        problem = problem or "Drive entregó el archivo vacío."
+    raise CommandError(problem or "No pude bajar ese archivo de Drive.")
+
+
+def _gdrive_mensaje(nombre: str, entries: list[dict], folder_id: str) -> str:
+    """Listado numerado de una carpeta con la pista para seguir bajando."""
+    folders = sum(1 for item in entries if item["folder"])
+    files = len(entries) - folders
+    lines = [f"📁 {nombre[:120]}", f"📂 {folders} carpeta(s) · 📄 {files} archivo(s)", ""]
+    for index, item in enumerate(entries[:GDRIVE_MAX_LIST], 1):
+        icon = "📂" if item["folder"] else "📄"
+        lines.append(f"{index}. {icon} {item['name'][:80]}")
+    if len(entries) > GDRIVE_MAX_LIST:
+        lines.append(f"… y {len(entries) - GDRIVE_MAX_LIST} más")
+    lines.append("")
+    lines.append(f"Bajar uno: /descargar {drive_folder_url(folder_id)} <número>")
+    lines.append("Bajar todo lo de dentro: /descargar <enlace> todo")
+    return truncate("\n".join(lines), 3800)
+
+
+def drive_folder_url(folder_id: str) -> str:
+    return f"https://drive.google.com/drive/folders/{folder_id}"
+
+
+async def _gdrive_descargar(update: Update, link: str, extra: str) -> None:
+    """Tronco de /descargar para enlaces de Google Drive."""
+    message = update.effective_message
+    part = _gdrive_parte(link)
+    if not part:
+        raise CommandError(
+            "Ese enlace de Drive no trae carpeta ni archivo. Copia el enlace "
+            "completo (drive.google.com/drive/folders/…)."
+        )
+    kind, ident = part
+    choice = (extra or "").strip().lower()
+    try:
+        async with download_task(update, "Google Drive · descarga") as job:
+            with tempfile.TemporaryDirectory(prefix="drive-") as folder:
+                if kind == "file":
+                    files = [{"id": ident, "name": "", "folder": False}]
+                else:
+                    job.stage = "Leyendo la carpeta de Drive"
+                    entries = await asyncio.to_thread(_gdrive_listar, ident)
+                    if not entries:
+                        raise CommandError(
+                            "Esa carpeta está vacía o no es pública (en Drive: "
+                            "Compartir → «Cualquier persona con el enlace»)."
+                        )
+                    if choice in ("todo", "all", "todos", "*"):
+                        job.stage = "Buscando los archivos dentro"
+                        files = await asyncio.to_thread(_gdrive_hallar, ident)
+                        if not files:
+                            raise CommandError("No encontré archivos dentro de esa carpeta.")
+                    elif choice:
+                        try:
+                            picked = entries[int(choice) - 1]
+                        except (ValueError, IndexError):
+                            raise CommandError(
+                                f"Elige un número del 1 al {len(entries)} "
+                                "(o «todo» para bajarlo todo)."
+                            )
+                        if not picked["folder"]:
+                            files = [picked]
+                        else:
+                            job.stage = f"Abriendo {picked['name'][:50]}"
+                            inside = await asyncio.to_thread(_gdrive_listar, picked["id"])
+                            files = [item for item in inside if not item["folder"]]
+                            if not files:
+                                await message.reply_text(
+                                    _gdrive_mensaje(picked["name"], inside, picked["id"])
+                                )
+                                return
+                    else:
+                        files = [item for item in entries if not item["folder"]]
+                        if not files:
+                            await message.reply_text(
+                                _gdrive_mensaje("Carpeta de Google Drive", entries, ident)
+                            )
+                            return
+                total = min(len(files), GDRIVE_MAX_FILES)
+                if len(files) > GDRIVE_MAX_FILES:
+                    await message.reply_text(
+                        f"Esa carpeta tiene {len(files)} archivos; te mando los "
+                        f"primeros {GDRIVE_MAX_FILES}. Pide «todo» o elige un "
+                        "número para el resto."
+                    )
+                for index, item in enumerate(files[:GDRIVE_MAX_FILES], 1):
+                    _dl_check(job)
+                    job.stage = f"Google Drive · archivo {index}/{total}"
+                    path = await asyncio.to_thread(_gdrive_bajar, item, folder, job)
+                    _dl_check(job)
+                    info = {
+                        "title": path.stem[:150],
+                        "ext": path.suffix.lstrip(".").lower(),
+                        "extractor_key": f"Google Drive · {index}/{total}",
+                    }
+                    await _redes_entregar(message, job, {"path": path, "info": info})
+                    path.unlink(missing_ok=True)
+    except DownloadCancelled:
+        raise
+
+
 async def _redes_descargar(
     update: Update, context: ContextTypes.DEFAULT_TYPE, plataforma: str
 ) -> None:
@@ -10358,9 +10645,11 @@ async def _redes_descargar(
     etiqueta = REDES_PLATAFORMAS[plataforma][1]
     usage = f"/{plataforma} <enlace>"
     if plataforma == "descargar":
-        usage = "/descargar <enlace>\n\n" + REDES_AYUDA
+        usage = "/descargar <enlace> [número|todo]\n\n" + REDES_AYUDA
     raw = require_args(context, usage)
-    link = raw.strip().split()[0]
+    chunks = raw.strip().split()
+    link = chunks[0]
+    extra = " ".join(chunks[1:])
     if not re.match(r"^[a-z][a-z0-9+.-]*://", link, re.I):
         link = "https://" + link.lstrip("/")
     if plataforma != "descargar":
@@ -10371,6 +10660,9 @@ async def _redes_descargar(
                 f"Ese enlace no es de {etiqueta}. Para cualquier otro sitio "
                 "usa /descargar."
             )
+    if _gdrive_es(link):
+        await _gdrive_descargar(update, link, extra)
+        return
     if _threads_es(link):
         await _threads_descargar(update, link)
         return
