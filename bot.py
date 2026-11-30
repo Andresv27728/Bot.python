@@ -85,7 +85,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.50"
+VERSION = "3.51"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -268,6 +268,29 @@ COMMANDS: list[tuple[str, str, str]] = [
         "frena los enlaces del grupo (borrar, avisar o expulsar)",
     ),
     ("echo", " <texto>", "repito tu texto"),
+    ("rpg", "", "tu perfil de la economía RPG"),
+    ("diario", "", "tu recompensa diaria con racha"),
+    ("trabajar", "", "gana monedas cada media hora"),
+    ("aventura", "", "pelea contra un enemigo y gana botín"),
+    ("gacha", " [1-10]", "saca personajes anime al azar"),
+    ("waifus", " [página]", "tu colección de personajes"),
+    ("waifu", " <nombre>", "ficha de un personaje tuyo"),
+    ("tienda", "", "objetos de la tienda RPG"),
+    ("comprar", " <objeto> [cantidad]", "compra en la tienda"),
+    ("inventario", "", "tus objetos y cuántos tienes"),
+    ("usar", " <objeto>", "usa un objeto del inventario"),
+    ("entrenar", " <personaje>", "sube de nivel un personaje"),
+    ("duelo", " <@usuario|ID> [apuesta]", "duelo con otro jugador"),
+    ("banco", " <depositar|retirar> <cantidad|todo>", "guarda o saca monedas"),
+    ("pagar", " <@usuario|ID> <cantidad>", "transfiere monedas"),
+    ("apostar", " <cantidad> [cara|cruz]", "cara o cruz por monedas"),
+    ("casar", " <@usuario|ID>", "cásate (necesitas un anillo)"),
+    ("divorciar", "", "rompe tu compromiso"),
+    ("pareja", "", "quién es tu pareja"),
+    ("regalar", " <personaje> <@usuario|ID>", "regala un personaje"),
+    ("vender", " <personaje>", "vende un personaje por monedas"),
+    ("logros", "", "tus logros del RPG"),
+    ("top", " [dinero|nivel|waifus]", "ranking del RPG"),
 ]
 
 # Telegram solo acepta 100 comandos en el menú nativo. Los que quedan fuera de
@@ -292,6 +315,33 @@ NATIVE_MENU_SKIP = {
     "apistatus",
     "separar",
     "denoise",
+    # El RPG tiene 23 comandos y el menú solo admite 100 en total: los cinco
+    # principales van en el menú nativo y el resto vive en /menu y /help.
+    "trabajar",
+    "aventura",
+    "waifu",
+    "comprar",
+    "inventario",
+    "usar",
+    "entrenar",
+    "duelo",
+    "banco",
+    "pagar",
+    "apostar",
+    "casar",
+    "divorciar",
+    "pareja",
+    "regalar",
+    "vender",
+    "logros",
+    "top",
+    # Para dejarles sitio en el menú nativo, fuera los generadores de imágenes
+    # menos usados (siguen funcionando y salen en /menu).
+    "qwindows",
+    "cumple",
+    "nivel",
+    "banner",
+    "bratvid",
 }
 
 # --------------------------------------------------------------------------
@@ -455,7 +505,13 @@ DATA_FILE = SELF_PATH.with_name("bot_data.json")
 # Tu ID de Telegram para recibir avisos cuando una API falle (míralo en /info).
 OWNER_ID: int | None = None
 
-_DATA: dict = {"reminders": [], "usage": {}, "prefs": {}, "antilink": {}}
+_DATA: dict = {
+    "reminders": [],
+    "usage": {},
+    "prefs": {},
+    "antilink": {},
+    "rpg": {"users": {}},
+}
 _DATA_DIRTY = False
 
 
@@ -466,7 +522,7 @@ def load_data() -> None:
         return
     if not isinstance(parsed, dict):
         return
-    for key in ("reminders", "usage", "prefs", "antilink"):
+    for key in ("reminders", "usage", "prefs", "antilink", "rpg"):
         if isinstance(parsed.get(key), type(_DATA[key])):
             _DATA[key] = parsed[key]
 
@@ -693,6 +749,18 @@ CATEGORIES: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "Juegos y azar",
         "Juegos y azar",
         ("dado", "moneda", "carta", "trivia", "pokemon", "tcg"),
+    ),
+    (
+        "rpg",
+        "⚔️",
+        "RPG y waifus",
+        "Economía RPG, gacha y waifus",
+        (
+            "rpg", "diario", "trabajar", "aventura", "gacha", "waifus", "waifu",
+            "tienda", "comprar", "inventario", "usar", "entrenar", "duelo",
+            "banco", "pagar", "apostar", "casar", "divorciar", "pareja",
+            "regalar", "vender", "logros", "top",
+        ),
     ),
     (
         "ia",
@@ -11560,6 +11628,1255 @@ async def cmd_bilibili(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await _redes_descargar(update, context, "bilibili")
 
 
+# ---------------------------------------------------------------------------
+# Economía RPG: monedas, gacha, waifus, tienda, banco y duelos.
+# La base de personajes vive en personajes.json del repositorio y se descarga
+# en caliente con _fetch_url: el servidor no clona nada, solo baja el JSON.
+# ---------------------------------------------------------------------------
+PERSONAJES_URL = (
+    "https://raw.githubusercontent.com/Andresv27728/Bot.python/main/personajes.json"
+)
+PERSONAJES_TTL = 6 * 3600  # segundos que vale la base antes de volver a bajarla
+_PERSONAJES: list[dict] = []
+_PERSONAJES_CARGADO = 0.0
+
+RAREZAS: dict[str, dict] = {
+    "comun": {
+        "nombre": "Común",
+        "icono": "⚪",
+        "peso": 50,
+        "poder": 12,
+        "valor": 120,
+        "xp": 12,
+    },
+    "raro": {
+        "nombre": "Raro",
+        "icono": "🔵",
+        "peso": 27,
+        "poder": 32,
+        "valor": 450,
+        "xp": 30,
+    },
+    "epico": {
+        "nombre": "Épico",
+        "icono": "🟣",
+        "peso": 15,
+        "poder": 70,
+        "valor": 1400,
+        "xp": 70,
+    },
+    "legendario": {
+        "nombre": "Legendario",
+        "icono": "🟡",
+        "peso": 6,
+        "poder": 150,
+        "valor": 5000,
+        "xp": 160,
+    },
+    "mitico": {
+        "nombre": "Mítico",
+        "icono": "🔴",
+        "peso": 2,
+        "poder": 320,
+        "valor": 16000,
+        "xp": 350,
+    },
+}
+RPG_ORDEN = ("comun", "raro", "epico", "legendario", "mitico")
+RPG_GACHA = 350  # monedas por tirada
+RPG_DIARIO = 400  # base de la recompensa diaria
+RPG_DIARIO_ESPERA = 24 * 3600
+RPG_TRABAJO_ESPERA = 30 * 60
+RPG_AVENTURA_ESPERA = 45 * 60
+RPG_DUELO_ESPERA = 3 * 60
+RPG_NIVEL_XP = 250  # xp para el nivel 2; sube 120 por nivel
+RPG_EQUIPO = 3  # personajes que cuentan para el poder
+RPG_NIVEL_MAX = 50
+
+_PERSONAJES_FALLBACK: list[dict] = [
+    {"id": "fb-naruto", "nombre": "Naruto Uzumaki", "serie": "Naruto", "genero": "male", "rareza": "legendario", "imagen": ""},
+    {"id": "fb-sasuke", "nombre": "Sasuke Uchiha", "serie": "Naruto", "genero": "male", "rareza": "epico", "imagen": ""},
+    {"id": "fb-sakura", "nombre": "Sakura Haruno", "serie": "Naruto", "genero": "female", "rareza": "raro", "imagen": ""},
+    {"id": "fb-luffy", "nombre": "Monkey D. Luffy", "serie": "One Piece", "genero": "male", "rareza": "mitico", "imagen": ""},
+    {"id": "fb-zoro", "nombre": "Roronoa Zoro", "serie": "One Piece", "genero": "male", "rareza": "legendario", "imagen": ""},
+    {"id": "fb-nami", "nombre": "Nami", "serie": "One Piece", "genero": "female", "rareza": "epico", "imagen": ""},
+    {"id": "fb-robin", "nombre": "Nico Robin", "serie": "One Piece", "genero": "female", "rareza": "epico", "imagen": ""},
+    {"id": "fb-goku", "nombre": "Son Goku", "serie": "Dragon Ball", "genero": "male", "rareza": "mitico", "imagen": ""},
+    {"id": "fb-vegeta", "nombre": "Vegeta", "serie": "Dragon Ball", "genero": "male", "rareza": "legendario", "imagen": ""},
+    {"id": "fb-bulma", "nombre": "Bulma", "serie": "Dragon Ball", "genero": "female", "rareza": "raro", "imagen": ""},
+    {"id": "fb-levi", "nombre": "Levi Ackerman", "serie": "Shingeki no Kyojin", "genero": "male", "rareza": "mitico", "imagen": ""},
+    {"id": "fb-mikasa", "nombre": "Mikasa Ackerman", "serie": "Shingeki no Kyojin", "genero": "female", "rareza": "legendario", "imagen": ""},
+    {"id": "fb-gojo", "nombre": "Satoru Gojo", "serie": "Jujutsu Kaisen", "genero": "male", "rareza": "mitico", "imagen": ""},
+    {"id": "fb-nobara", "nombre": "Nobara Kugisaki", "serie": "Jujutsu Kaisen", "genero": "female", "rareza": "epico", "imagen": ""},
+    {"id": "fb-tanjiro", "nombre": "Tanjiro Kamado", "serie": "Kimetsu no Yaiba", "genero": "male", "rareza": "legendario", "imagen": ""},
+    {"id": "fb-nezuko", "nombre": "Nezuko Kamado", "serie": "Kimetsu no Yaiba", "genero": "female", "rareza": "legendario", "imagen": ""},
+    {"id": "fb-zenitsu", "nombre": "Zenitsu Agatsuma", "serie": "Kimetsu no Yaiba", "genero": "male", "rareza": "raro", "imagen": ""},
+    {"id": "fb-rem", "nombre": "Rem", "serie": "Re:Zero", "genero": "female", "rareza": "legendario", "imagen": ""},
+    {"id": "fb-emilia", "nombre": "Emilia", "serie": "Re:Zero", "genero": "female", "rareza": "epico", "imagen": ""},
+    {"id": "fb-asuna", "nombre": "Asuna Yuuki", "serie": "Sword Art Online", "genero": "female", "rareza": "epico", "imagen": ""},
+    {"id": "fb-kirito", "nombre": "Kirito", "serie": "Sword Art Online", "genero": "male", "rareza": "raro", "imagen": ""},
+    {"id": "fb-frieren", "nombre": "Frieren", "serie": "Sousou no Frieren", "genero": "female", "rareza": "legendario", "imagen": ""},
+    {"id": "fb-fern", "nombre": "Fern", "serie": "Sousou no Frieren", "genero": "female", "rareza": "epico", "imagen": ""},
+    {"id": "fb-anime", "nombre": "Anya Forger", "serie": "Spy x Family", "genero": "female", "rareza": "epico", "imagen": ""},
+]
+
+RPG_TRABAJOS = (
+    "repartidor de ramen",
+    "cazador de demonios",
+    "mesero del Maid Café",
+    "domador de slimes",
+    "minero de cristales",
+    "profesor de la Academia Ninja",
+    "guardaespaldas de la tsundere",
+    "herrero de katanas",
+    "cocinero del Baratie",
+    "recolector de hierbas mágicas",
+    "entrenador de Pokémon",
+    "cartógrafo del Mundo Perdido",
+    "bardo en la taberna del gremio",
+    "limpiabotas de la secta oscura",
+    "repartidor de pizzas a domicilio ninja",
+)
+
+RPG_ENEMIGOS = (
+    ("un slime gigante", 40),
+    ("un goblin ladrón", 90),
+    ("un esqueleto con espada oxidada", 160),
+    ("una araña del bosque oscuro", 240),
+    ("un ogro de las montañas", 330),
+    ("un caballero caído", 430),
+    ("un titán de 15 metros", 560),
+    ("un dragón adolescente", 720),
+)
+
+RPG_ITEMS: dict[str, dict] = {
+    "pocion": {
+        "nombre": "Poción de energía",
+        "icono": "🧪",
+        "precio": 250,
+        "desc": "quita las esperas de diario, trabajo y aventura",
+    },
+    "bebida": {
+        "nombre": "Bebida energética",
+        "icono": "🥤",
+        "precio": 400,
+        "desc": "+120 XP al instante",
+    },
+    "amuleto": {
+        "nombre": "Amuleto de la suerte",
+        "icono": "🍀",
+        "precio": 1800,
+        "desc": "la próxima tirada sale rara o mejor",
+    },
+    "cofre": {
+        "nombre": "Cofre misterioso",
+        "icono": "🎁",
+        "precio": 1200,
+        "desc": "monedas o un personaje al azar",
+    },
+    "armadura": {
+        "nombre": "Armadura del héroe",
+        "icono": "🛡",
+        "precio": 2600,
+        "desc": "+50 de poder en duelos y aventuras",
+    },
+    "espada": {
+        "nombre": "Espada legendaria",
+        "icono": "🗡",
+        "precio": 3000,
+        "desc": "+80 de poder en duelos y aventuras",
+    },
+    "anillo": {
+        "nombre": "Anillo de compromiso",
+        "icono": "💍",
+        "precio": 5000,
+        "desc": "hace falta para /casar",
+    },
+}
+
+RPG_LOGROS = (
+    ("nivel2", "🥉 Primer paso", "llega al nivel 2", lambda p: _rpg_nivel_info(p.get("xp", 0))[0] >= 2),
+    ("nivel10", "🏅 Veterano", "llega al nivel 10", lambda p: _rpg_nivel_info(p.get("xp", 0))[0] >= 10),
+    ("nivel20", "👑 Leyenda", "llega al nivel 20", lambda p: _rpg_nivel_info(p.get("xp", 0))[0] >= 20),
+    ("coleccion10", "🎴 Coleccionista", "reúne 10 personajes", lambda p: len(p.get("chars") or {}) >= 10),
+    ("coleccion50", "📚 Otaku de élite", "reúne 50 personajes", lambda p: len(p.get("chars") or {}) >= 50),
+    ("mitico1", "🔴 Cazador de mitos", "consigue un mítico", lambda p: any((v or {}).get("r") == "mitico" for v in (p.get("chars") or {}).values())),
+    ("gacha25", "🎰 Adicto al gacha", "haz 25 tiradas", lambda p: int(p.get("gachas", 0)) >= 25),
+    ("duelos5", "⚔️ Duelista", "gana 5 duelos", lambda p: int(p.get("victorias", 0)) >= 5),
+    ("trabajos10", "💼 Asalariado", "trabaja 10 veces", lambda p: int(p.get("trabajos", 0)) >= 10),
+    ("aventuras10", "🗺 Explorador", "completa 10 aventuras", lambda p: int(p.get("aventuras", 0)) >= 10),
+    ("rico", "💎 Rico de verdad", "junta 10 000 monedas", lambda p: _rpg_total(p) >= 10000),
+    ("casado", "💍 Prometido", "cásate con alguien", lambda p: bool(p.get("pareja"))),
+)
+
+
+def _rpg_nivel_info(xp: object) -> tuple[int, int, int]:
+    """(nivel, xp dentro del nivel, xp que pide el siguiente)."""
+    nivel = 1
+    resto = max(0, int(xp or 0))
+    necesita = RPG_NIVEL_XP
+    while resto >= necesita and nivel < 99:
+        resto -= necesita
+        nivel += 1
+        necesita = RPG_NIVEL_XP + (nivel - 1) * 120
+    return nivel, resto, necesita
+
+
+def _rpg_sumar_xp(perfil: dict, xp: int) -> int:
+    """Suma XP y devuelve cuántos niveles subió (con bonus de monedas)."""
+    antes = _rpg_nivel_info(perfil.get("xp", 0))[0]
+    perfil["xp"] = max(0, int(perfil.get("xp", 0) or 0)) + max(0, int(xp))
+    despues = _rpg_nivel_info(perfil["xp"])[0]
+    subidos = max(0, despues - antes)
+    if subidos:
+        perfil["coins"] = max(0, int(perfil.get("coins", 0) or 0)) + subidos * 250
+    return subidos
+
+
+def _rpg_tiempo(segundos: object) -> str:
+    total = max(0, int(segundos or 0))
+    horas, resto = divmod(total, 3600)
+    minutos, segs = divmod(resto, 60)
+    if horas:
+        return f"{horas} h {minutos} min"
+    if minutos:
+        return f"{minutos} min {segs} s"
+    return f"{segs} s"
+
+
+def _rpg_perfil_nuevo(nombre: str = "") -> dict:
+    return {
+        "nombre": (nombre or "")[:40],
+        "coins": 600,
+        "bank": 0,
+        "xp": 0,
+        "chars": {},
+        "inv": {},
+        "cd": {},
+        "pareja": "",
+        "racha": 0,
+        "ultimo_diario": 0,
+        "gachas": 0,
+        "trabajos": 0,
+        "aventuras": 0,
+        "duelos": 0,
+        "victorias": 0,
+        "suerte": False,
+        "creado": time.time(),
+    }
+
+
+def _rpg_normal(perfil: dict) -> dict:
+    """Rellena claves que falten y arregla tipos de un perfil guardado."""
+    for clave, valor in _rpg_perfil_nuevo().items():
+        perfil.setdefault(clave, valor)
+    if not isinstance(perfil.get("chars"), dict):
+        perfil["chars"] = {}
+    if not isinstance(perfil.get("inv"), dict):
+        perfil["inv"] = {}
+    if not isinstance(perfil.get("cd"), dict):
+        perfil["cd"] = {}
+    return perfil
+
+
+def _rpg_usuarios() -> dict:
+    rpg = _DATA.get("rpg")
+    if not isinstance(rpg, dict):
+        rpg = {}
+        _DATA["rpg"] = rpg
+    usuarios = rpg.get("users")
+    if not isinstance(usuarios, dict):
+        usuarios = {}
+        rpg["users"] = usuarios
+    return usuarios
+
+
+def _rpg_por_id(uid: str, nombre: str = "") -> dict:
+    usuarios = _rpg_usuarios()
+    perfil = usuarios.get(uid)
+    if not isinstance(perfil, dict):
+        perfil = _rpg_perfil_nuevo(nombre)
+        usuarios[uid] = perfil
+    return _rpg_normal(perfil)
+
+
+def _rpg_usuario(update: Update) -> dict:
+    user = getattr(update, "effective_user", None)
+    uid = str(getattr(user, "id", 0) or 0)
+    nombre = (
+        getattr(user, "first_name", None)
+        or getattr(user, "username", None)
+        or ""
+    )
+    perfil = _rpg_por_id(uid, str(nombre))
+    if nombre:
+        perfil["nombre"] = str(nombre)[:40]
+    return perfil
+
+
+def _rpg_total(perfil: dict) -> int:
+    """Monedas en cartera más las del banco."""
+    return max(0, int(perfil.get("coins", 0) or 0)) + max(0, int(perfil.get("bank", 0) or 0))
+
+
+def _rpg_espera(perfil: dict, clave: str, segundos: int) -> int:
+    ultimo = float((perfil.get("cd") or {}).get(clave, 0) or 0)
+    return max(0, int(ultimo + segundos - time.time()))
+
+
+def _rpg_marcar(perfil: dict, clave: str) -> None:
+    perfil.setdefault("cd", {})[clave] = time.time()
+
+
+def _rpg_poder_personaje(entrada: dict) -> int:
+    datos = RAREZAS.get(str(entrada.get("r") or "comun")) or RAREZAS["comun"]
+    nivel = max(1, int(entrada.get("lvl", 1) or 1))
+    return int(datos["poder"]) + (nivel - 1) * max(4, int(datos["poder"]) // 4)
+
+
+def _rpg_bonus(perfil: dict) -> int:
+    inv = perfil.get("inv") or {}
+    return 80 * max(0, int(inv.get("espada", 0) or 0)) + 50 * max(
+        0, int(inv.get("armadura", 0) or 0)
+    )
+
+
+def _rpg_poder_total(perfil: dict) -> int:
+    entradas = [v for v in (perfil.get("chars") or {}).values() if isinstance(v, dict)]
+    entradas.sort(key=_rpg_poder_personaje, reverse=True)
+    nivel = _rpg_nivel_info(perfil.get("xp", 0))[0]
+    return (
+        sum(_rpg_poder_personaje(e) for e in entradas[:RPG_EQUIPO])
+        + _rpg_bonus(perfil)
+        + 5 * nivel
+    )
+
+
+def _rpg_mejores(perfil: dict, cuantos: int = RPG_EQUIPO) -> list[dict]:
+    entradas = [v for v in (perfil.get("chars") or {}).values() if isinstance(v, dict)]
+    entradas.sort(key=_rpg_poder_personaje, reverse=True)
+    return entradas[:cuantos]
+
+
+def _rpg_icono(rareza: object) -> str:
+    datos = RAREZAS.get(str(rareza or "comun")) or RAREZAS["comun"]
+    return f"{datos['icono']} {datos['nombre']}"
+
+
+def _rpg_clave(nombre: str) -> str:
+    return fold(nombre).replace(" ", "-")[:60] or "personaje"
+
+
+async def _rpg_base() -> list[dict]:
+    """Baja personajes.json del repo (o usa el respaldo) y lo cachea."""
+    global _PERSONAJES, _PERSONAJES_CARGADO
+    ahora = time.time()
+    if _PERSONAJES and ahora - _PERSONAJES_CARGADO < PERSONAJES_TTL:
+        return _PERSONAJES
+    base: list[dict] = []
+    try:
+        status, body, _ = await asyncio.to_thread(
+            _fetch_url, PERSONAJES_URL, "application/json", 25
+        )
+        if status == 200 and body:
+            datos = json.loads(body.decode("utf-8", "replace"))
+            if isinstance(datos, list):
+                base = [
+                    item
+                    for item in datos
+                    if isinstance(item, dict) and str(item.get("nombre") or "").strip()
+                ]
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+        print(f"No pude bajar la base de personajes: {exc}")
+    if not base:
+        base = _PERSONAJES_FALLBACK
+    _PERSONAJES = base
+    _PERSONAJES_CARGADO = ahora
+    return base
+
+
+def _rpg_rareza_tirada(suerte: bool = False) -> str:
+    total = sum(int(datos["peso"]) for datos in RAREZAS.values())
+    dado = random.uniform(0, total)
+    elegida = "comun"
+    for clave in RPG_ORDEN:
+        dado -= int(RAREZAS[clave]["peso"])
+        if dado <= 0:
+            elegida = clave
+            break
+    if suerte and elegida == "comun":
+        elegida = "raro"
+    return elegida
+
+
+def _rpg_sortear(base: list[dict], suerte: bool = False) -> dict:
+    rareza = _rpg_rareza_tirada(suerte)
+    grupo = [x for x in base if str(x.get("rareza") or "comun") == rareza]
+    if not grupo:
+        grupo = base
+    return random.choice(grupo)
+
+
+async def _rpg_foto(message, personaje: dict, caption: str) -> None:
+    """Manda la ficha con imagen; si Telegram no puede, solo texto."""
+    url = str(personaje.get("imagen") or "").strip()
+    if url.startswith("https://"):
+        try:
+            await message.reply_photo(photo=url, caption=truncate(caption, 1000))
+            return
+        except TelegramError:
+            pass
+    await message.reply_text(truncate(caption, 3800))
+
+
+def _rpg_objetivo(update: Update, texto: str) -> tuple[str, str]:
+    """ID y nombre del destinatario: por respuesta o por ID numérico."""
+    message = update.effective_message
+    reply = getattr(message, "reply_to_message", None)
+    suyo = getattr(reply, "from_user", None) if reply is not None else None
+    if suyo is not None:
+        nombre = getattr(suyo, "first_name", None) or getattr(suyo, "username", "") or ""
+        return str(getattr(suyo, "id", 0) or 0), str(nombre)
+    limpio = (texto or "").strip().lstrip("@")
+    if limpio.isdigit() and int(limpio) > 0:
+        return limpio, ""
+    raise CommandError("Responde a un mensaje suyo o pásame su ID numérico.")
+
+
+def _rpg_item(texto: str) -> tuple[str, dict]:
+    clave = fold(texto).replace(" ", "")
+    if not clave:
+        raise CommandError("¿Qué objeto? Mira /tienda.")
+    if clave in RPG_ITEMS:
+        return clave, RPG_ITEMS[clave]
+    for nombre, datos in RPG_ITEMS.items():
+        if clave in fold(datos["nombre"]).replace(" ", ""):
+            return nombre, datos
+    raise CommandError(f"No tengo «{texto[:30]}». Mira /tienda para ver qué hay.")
+
+
+async def cmd_rpg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Perfil de la economía: nivel, monedas, colección y pareja."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    nivel, resto, necesita = _rpg_nivel_info(perfil.get("xp", 0))
+    mejores = _rpg_mejores(perfil)
+    lineas = [
+        f"⚔️ PERFIL RPG · {perfil.get('nombre') or 'jugador'}",
+        "",
+        f"🏅 Nivel {nivel} · {resto}/{necesita} XP",
+        f"💰 Cartera: {money(int(perfil.get('coins', 0) or 0))} monedas",
+        f"🏦 Banco: {money(int(perfil.get('bank', 0) or 0))} monedas",
+        f"🎴 Personajes: {len(perfil.get('chars') or {})} · 💪 Poder: {_rpg_poder_total(perfil):,}",
+    ]
+    if mejores:
+        lineas.append("")
+        lineas.append("🌟 Tu equipo:")
+        for entrada in mejores:
+            lineas.append(
+                f"{RAREZAS.get(str(entrada.get('r')), RAREZAS['comun'])['icono']} "
+                f"{str(entrada.get('n') or '?')[:40]} · nv {int(entrada.get('lvl', 1) or 1)}"
+            )
+    pareja = str(perfil.get("pareja") or "")
+    if pareja:
+        otro = _rpg_usuarios().get(pareja) or {}
+        lineas.append(f"💍 Pareja: {str(otro.get('nombre') or pareja)[:40]}")
+    else:
+        lineas.append("💍 Pareja: todavía nadie")
+    lineas += [
+        "",
+        f"🔥 Racha diaria: {int(perfil.get('racha', 0) or 0)}",
+        "",
+        "🎴 /gacha tira personajes · 🛒 /tienda · 🏆 /top",
+    ]
+    await message.reply_text(truncate("\n".join(lineas)))
+
+
+async def cmd_diario(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Recompensa diaria con racha: cada día seguido paga más."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    espera = _rpg_espera(perfil, "diario", RPG_DIARIO_ESPERA)
+    if espera:
+        raise CommandError(
+            f"Ya cobraste hoy. Vuelve en {_rpg_tiempo(espera)}.\n"
+            f"🔥 Racha actual: {int(perfil.get('racha', 0) or 0)}"
+        )
+    hoy = int(time.time() // 86400)
+    ultimo = int(perfil.get("ultimo_diario", 0) or 0)
+    perfil["racha"] = (
+        min(30, int(perfil.get("racha", 0) or 0) + 1) if ultimo == hoy - 1 else 1
+    )
+    perfil["ultimo_diario"] = hoy
+    nivel = _rpg_nivel_info(perfil.get("xp", 0))[0]
+    premio = RPG_DIARIO + 75 * int(perfil["racha"]) + 20 * nivel
+    perfil["coins"] = int(perfil.get("coins", 0) or 0) + premio
+    subidos = _rpg_sumar_xp(perfil, 25)
+    _rpg_marcar(perfil, "diario")
+    save_data(force=True)
+    lineas = [
+        "🎁 RECOMPENSA DIARIA",
+        f"💰 +{money(premio)} monedas",
+        f"⭐ +25 XP · 🔥 Racha: {int(perfil['racha'])} día(s)",
+        f"💼 Cartera: {money(int(perfil['coins']))}",
+    ]
+    if subidos:
+        lineas.append(f"🎉 ¡Subiste {subidos} nivel(es)! +{subidos * 250} monedas de bonus.")
+    lineas.append("\nVuelve mañana para no perder la racha.")
+    await message.reply_text("\n".join(lineas))
+
+
+async def cmd_trabajar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Trabajitos cada media hora: monedas y un poco de XP."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    espera = _rpg_espera(perfil, "trabajo", RPG_TRABAJO_ESPERA)
+    if espera:
+        raise CommandError(
+            f"Estás cansado. Descansa {_rpg_tiempo(espera)} y vuelve a /trabajar."
+        )
+    nivel = _rpg_nivel_info(perfil.get("xp", 0))[0]
+    trabajo = random.choice(RPG_TRABAJOS)
+    paga = random.randint(120, 320) + nivel * 12
+    xp = random.randint(15, 35)
+    perfil["coins"] = int(perfil.get("coins", 0) or 0) + paga
+    perfil["trabajos"] = int(perfil.get("trabajos", 0) or 0) + 1
+    subidos = _rpg_sumar_xp(perfil, xp)
+    _rpg_marcar(perfil, "trabajo")
+    save_data(force=True)
+    lineas = [
+        f"💼 Trabajaste de {trabajo}",
+        f"💰 +{money(paga)} monedas · ⭐ +{xp} XP",
+        f"💼 Cartera: {money(int(perfil['coins']))}",
+    ]
+    if subidos:
+        lineas.append(f"🎉 ¡Subiste {subidos} nivel(es)! +{subidos * 250} monedas.")
+    await message.reply_text("\n".join(lineas))
+
+
+async def cmd_aventura(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Pelea contra un enemigo al azar: botín si ganas, susto si pierdes."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    espera = _rpg_espera(perfil, "aventura", RPG_AVENTURA_ESPERA)
+    if espera:
+        raise CommandError(
+            f"Todavía estás vendado. Vuelve en {_rpg_tiempo(espera)}."
+        )
+    nombre, poder_enemigo = random.choice(RPG_ENEMIGOS)
+    poder = _rpg_poder_total(perfil)
+    probabilidad = poder / max(1, poder + poder_enemigo)
+    gane = random.random() < probabilidad
+    nivel = _rpg_nivel_info(perfil.get("xp", 0))[0]
+    lineas = ["🗺 AVENTURA", f"Te topaste con {nombre} ({poder_enemigo} de poder)."]
+    if gane:
+        botin = random.randint(180, 520) + nivel * 15 + poder_enemigo // 2
+        xp = random.randint(25, 60) + poder_enemigo // 10
+        perfil["coins"] = int(perfil.get("coins", 0) or 0) + botin
+        subidos = _rpg_sumar_xp(perfil, xp)
+        lineas += ["⚔️ ¡Ganaste!", f"💰 +{money(botin)} monedas · ⭐ +{xp} XP"]
+        if subidos:
+            lineas.append(f"🎉 ¡Subiste {subidos} nivel(es)! +{subidos * 250} monedas.")
+    else:
+        perdida = min(int(perfil.get("coins", 0) or 0), random.randint(60, 180))
+        perfil["coins"] = int(perfil.get("coins", 0) or 0) - perdida
+        _rpg_sumar_xp(perfil, 10)
+        lineas += [
+            "💥 Perdiste el combate.",
+            f"💰 -{money(perdida)} monedas (se te cayeron al huir) · ⭐ +10 XP",
+        ]
+    perfil["aventuras"] = int(perfil.get("aventuras", 0) or 0) + 1
+    _rpg_marcar(perfil, "aventura")
+    save_data(force=True)
+    lineas.append(f"💪 Poder: {poder:,} · 💼 Cartera: {money(int(perfil['coins']))}")
+    await message.reply_text("\n".join(lineas))
+
+
+async def cmd_gacha(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Tira personajes anime al azar (1 a 10) desde la base del repositorio."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    crudo = " ".join(context.args).strip().lower() if context.args else "1"
+    if crudo in ("10", "x10"):
+        veces = 10
+    elif crudo.isdigit():
+        veces = int(crudo)
+    elif crudo in ("", "1"):
+        veces = 1
+    else:
+        raise CommandError("Uso: /gacha [1-10]   (10 tiradas de golpe con /gacha 10)")
+    veces = max(1, min(veces, 10))
+    coste = RPG_GACHA * veces
+    if int(perfil.get("coins", 0) or 0) < coste:
+        raise CommandError(
+            f"Necesitas {money(coste)} monedas y tienes {money(int(perfil.get('coins', 0))) }."
+            "\nPrueba /diario, /trabajar o /aventura."
+        )
+    base = await _rpg_base()
+    perfil["coins"] = int(perfil.get("coins", 0) or 0) - coste
+    suerte = bool(perfil.get("suerte"))
+    nuevos: list[dict] = []
+    repetidos: list[dict] = []
+    devuelto = 0
+    for _ in range(veces):
+        personaje = _rpg_sortear(base, suerte)
+        suerte = False
+        nombre = str(personaje.get("nombre") or "?").strip()[:60]
+        caso = str(personaje.get("rareza") or "comun")
+        datos = RAREZAS.get(caso) or RAREZAS["comun"]
+        clave = _rpg_clave(nombre)
+        entrada = {
+            "n": nombre,
+            "s": str(personaje.get("serie") or "Desconocida")[:80],
+            "r": caso,
+            "img": str(personaje.get("imagen") or ""),
+            "lvl": 1,
+        }
+        if clave in (perfil.get("chars") or {}):
+            devuelto += max(1, int(datos["valor"]) // 2)
+            repetidos.append(entrada)
+        else:
+            perfil.setdefault("chars", {})[clave] = entrada
+            nuevos.append(entrada)
+        perfil["gachas"] = int(perfil.get("gachas", 0) or 0) + 1
+    perfil["suerte"] = False
+    perfil["coins"] = int(perfil.get("coins", 0) or 0) + devuelto
+    _rpg_sumar_xp(perfil, 5 * veces)
+    save_data(force=True)
+    todos = nuevos + repetidos
+    mejores = sorted(todos, key=lambda e: RPG_ORDEN.index(str(e.get("r"))), reverse=True)
+    lineas = [f"🎴 GACHA · {veces} tirada(s) · -{money(coste)} monedas", ""]
+    for entrada in todos:
+        clave = _rpg_clave(str(entrada.get("n")))
+        marca = "🆕" if entrada in nuevos else "♻️"
+        lineas.append(
+            f"{marca} {_rpg_icono(entrada.get('r'))} · {entrada['n']} · {entrada['s']}"
+        )
+    if repetidos:
+        lineas.append(f"\n♻️ Repetidos convertidos en +{money(devuelto)} monedas.")
+    lineas.append(f"💼 Cartera: {money(int(perfil['coins']))}")
+    if mejores:
+        await _rpg_foto(message, mejores[0], "\n".join(lineas))
+    else:
+        await message.reply_text(truncate("\n".join(lineas)))
+
+
+async def cmd_waifus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Tu colección, con paginación por texto."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    chars = perfil.get("chars") or {}
+    if not chars:
+        raise CommandError(
+            "Todavía no tienes personajes. Prueba /gacha (350 monedas la tirada)."
+        )
+    por_pagina = 12
+    total_paginas = max(1, -(-len(chars) // por_pagina))
+    crudo = " ".join(context.args).strip() if context.args else "1"
+    pagina = int(crudo) if crudo.isdigit() else 1
+    pagina = max(1, min(pagina, total_paginas))
+    entradas = sorted(
+        chars.values(),
+        key=lambda e: (RPG_ORDEN.index(str(e.get("r") or "comun")), str(e.get("n"))),
+        reverse=True,
+    )
+    trozo = entradas[(pagina - 1) * por_pagina : pagina * por_pagina]
+    lineas = [
+        f"🎴 TUS PERSONAJES · {len(chars)}",
+        f"Página {pagina} de {total_paginas}",
+        "",
+    ]
+    for entrada in trozo:
+        lineas.append(
+            f"{_rpg_icono(entrada.get('r'))} · {str(entrada.get('n') or '?')[:38]}"
+            f" · nv {int(entrada.get('lvl', 1) or 1)}"
+        )
+    if total_paginas > 1:
+        lineas += ["", f"Escribe /waifus {min(pagina + 1, total_paginas)} para la siguiente."]
+    lineas += ["", "Detalle: /waifu <nombre> · Subir nivel: /entrenar <nombre>"]
+    await message.reply_text(truncate("\n".join(lineas)))
+
+
+async def cmd_waifu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Ficha con imagen de uno de tus personajes."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    texto = require_args(context, "/waifu <nombre>")
+    buscado = fold(texto)
+    encontrado: dict | None = None
+    for entrada in (perfil.get("chars") or {}).values():
+        if not isinstance(entrada, dict):
+            continue
+        if fold(str(entrada.get("n") or "")) == buscado:
+            encontrado = entrada
+            break
+    if encontrado is None:
+        for entrada in (perfil.get("chars") or {}).values():
+            if isinstance(entrada, dict) and buscado in fold(str(entrada.get("n") or "")):
+                encontrado = entrada
+                break
+    if encontrado is None:
+        raise CommandError(
+            f"No tienes a «{texto[:30]}». Mira /waifus o tira /gacha."
+        )
+    datos = RAREZAS.get(str(encontrado.get("r"))) or RAREZAS["comun"]
+    nivel = max(1, int(encontrado.get("lvl", 1) or 1))
+    detalle = [
+        f"{datos['icono']} {datos['nombre'].upper()} · {encontrado.get('n')}",
+        f"📺 {encontrado.get('s') or 'Desconocida'}",
+        "",
+        f"🎚 Nivel: {nivel}",
+        f"💪 Poder: {_rpg_poder_personaje(encontrado):,}",
+        f"💵 Valor de venta: {money(int(datos['valor']) * (1 + (nivel - 1) * 0.15))}",
+    ]
+    await _rpg_foto(message, encontrado, "\n".join(detalle))
+
+
+async def cmd_tienda(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Objetos de la tienda con sus precios y efectos."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    lineas = [
+        "🛒 TIENDA RPG",
+        f"💰 Cartera: {money(int(perfil.get('coins', 0) or 0))} monedas",
+        "",
+    ]
+    for clave, datos in RPG_ITEMS.items():
+        lineas.append(
+            f"{datos['icono']} {datos['nombre']} · {money(datos['precio'])} monedas"
+            f"\n   ↳ {datos['desc']}"
+        )
+    lineas += [
+        "",
+        "Compra con /comprar <objeto> [cantidad]",
+        "Usa lo tuyo con /inventario y /usar <objeto>",
+    ]
+    await message.reply_text(truncate("\n".join(lineas)))
+
+
+async def cmd_comprar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Compra objetos de la tienda, de uno en uno o por lotes."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    partes = list(context.args or [])
+    if not partes:
+        raise CommandError("Uso: /comprar <objeto> [cantidad]   (mira /tienda)")
+    cantidad = 1
+    if len(partes) > 1 and partes[-1].isdigit():
+        cantidad = max(1, min(int(partes[-1]), 99))
+        partes = partes[:-1]
+    clave, datos = _rpg_item(" ".join(partes))
+    coste = int(datos["precio"]) * cantidad
+    if int(perfil.get("coins", 0) or 0) < coste:
+        raise CommandError(
+            f"{cantidad}x {datos['nombre']} cuesta {money(coste)} y tienes "
+            f"{money(int(perfil.get('coins', 0)))}. Prueba /diario o /trabajar."
+        )
+    perfil["coins"] = int(perfil.get("coins", 0) or 0) - coste
+    perfil.setdefault("inv", {})
+    perfil["inv"][clave] = int(perfil["inv"].get(clave, 0) or 0) + cantidad
+    save_data(force=True)
+    lineas = [
+        f"✅ Compraste {cantidad}x {datos['icono']} {datos['nombre']}",
+        f"💰 -{money(coste)} monedas · Cartera: {money(int(perfil['coins']))}",
+        f"📦 Ahora tienes {int(perfil['inv'][clave])}.",
+    ]
+    if clave in ("pocion", "bebida", "amuleto", "cofre"):
+        lineas.append(f"Úsalo con /usar {clave}.")
+    elif clave == "anillo":
+        lineas.append("Con un anillo puedes /casar con alguien.")
+    else:
+        lineas.append("Ese objeto suma poder solo con tenerlo.")
+    await message.reply_text("\n".join(lineas))
+
+
+async def cmd_inventario(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Lo que llevas encima y el poder extra que da."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    inv = {k: int(v or 0) for k, v in (perfil.get("inv") or {}).items() if int(v or 0)}
+    lineas = ["🎒 INVENTARIO", ""]
+    if not inv:
+        lineas.append("Vacío. Mira /tienda para comprar algo.")
+    for clave, cuantos in inv.items():
+        datos = RPG_ITEMS.get(clave)
+        if not datos:
+            continue
+        lineas.append(f"{datos['icono']} {datos['nombre']} × {cuantos} — {datos['desc']}")
+    lineas += [
+        "",
+        f"🗡 Poder extra por equipo: +{_rpg_bonus(perfil)}",
+        f"💪 Poder total: {_rpg_poder_total(perfil):,}",
+    ]
+    if perfil.get("suerte"):
+        lineas.append("🍀 Tienes la suerte activada para el próximo /gacha.")
+    await message.reply_text(truncate("\n".join(lineas)))
+
+
+async def cmd_usar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Gasta un objeto del inventario."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    texto = require_args(context, "/usar <objeto>")
+    clave, datos = _rpg_item(texto)
+    inv = perfil.setdefault("inv", {})
+    if int(inv.get(clave, 0) or 0) <= 0:
+        raise CommandError(f"No tienes {datos['nombre']}. Cómpralo en /tienda.")
+    if clave in ("espada", "armadura"):
+        raise CommandError(
+            f"{datos['nombre']} funciona solo con llevarlo: suma +{_rpg_bonus(perfil)} de poder."
+        )
+    if clave == "anillo":
+        raise CommandError("El anillo se gasta solo al usar /casar con alguien.")
+    inv[clave] = int(inv.get(clave, 0) or 0) - 1
+    if not inv[clave]:
+        inv.pop(clave, None)
+    lineas = [f"{datos['icono']} Usaste {datos['nombre']}"]
+    if clave == "pocion":
+        for enfriamiento in ("diario", "trabajo", "aventura"):
+            (perfil.get("cd") or {}).pop(enfriamiento, None)
+        lineas.append("⚡ Se te quitaron las esperas de /diario, /trabajar y /aventura.")
+    elif clave == "bebida":
+        perfil["xp"] = max(0, int(perfil.get("xp", 0) or 0))
+        subidos = _rpg_sumar_xp(perfil, 120)
+        lineas.append("⭐ +120 XP")
+        if subidos:
+            lineas.append(f"🎉 ¡Subiste {subidos} nivel(es)! +{subidos * 250} monedas.")
+    elif clave == "amuleto":
+        perfil["suerte"] = True
+        lineas.append("🍀 Tu próximo /gacha sale raro o mejor.")
+    elif clave == "cofre":
+        if random.random() < 0.55:
+            premio = random.randint(400, 2200)
+            perfil["coins"] = int(perfil.get("coins", 0) or 0) + premio
+            lineas.append(f"💰 ¡{money(premio)} monedas dentro!")
+        else:
+            base = await _rpg_base()
+            personaje = _rpg_sortear(base, False)
+            nombre = str(personaje.get("nombre") or "?")[:60]
+            caso = str(personaje.get("rareza") or "comun")
+            llave = _rpg_clave(nombre)
+            if llave in (perfil.get("chars") or {}):
+                datos_extra = RAREZAS.get(caso) or RAREZAS["comun"]
+                premio = max(1, int(datos_extra["valor"]) // 2)
+                perfil["coins"] = int(perfil.get("coins", 0) or 0) + premio
+                lineas.append(f"♻️ Salió {nombre} repetido: +{money(premio)} monedas.")
+            else:
+                perfil.setdefault("chars", {})[llave] = {
+                    "n": nombre,
+                    "s": str(personaje.get("serie") or "Desconocida")[:80],
+                    "r": caso,
+                    "img": str(personaje.get("imagen") or ""),
+                    "lvl": 1,
+                }
+                lineas.append(f"🎴 ¡Salió {_rpg_icono(caso)} {nombre}!")
+    save_data(force=True)
+    lineas.append(f"📦 Quedan {int(inv.get(clave, 0) or 0)} en el inventario.")
+    await message.reply_text("\n".join(lineas))
+
+
+async def cmd_entrenar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Sube un nivel un personaje pagando monedas."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    texto = require_args(context, "/entrenar <personaje>")
+    buscado = fold(texto)
+    llave = ""
+    entrada: dict | None = None
+    for clave, valor in (perfil.get("chars") or {}).items():
+        if not isinstance(valor, dict):
+            continue
+        if fold(str(valor.get("n") or "")) == buscado or buscado in fold(
+            str(valor.get("n") or "")
+        ):
+            llave, entrada = clave, valor
+            break
+    if entrada is None:
+        raise CommandError(f"No tienes a «{texto[:30]}». Mira /waifus.")
+    nivel = max(1, int(entrada.get("lvl", 1) or 1))
+    if nivel >= RPG_NIVEL_MAX:
+        raise CommandError(f"{entrada.get('n')} ya está en el nivel máximo ({RPG_NIVEL_MAX}).")
+    coste = 150 * nivel
+    if int(perfil.get("coins", 0) or 0) < coste:
+        raise CommandError(
+            f"Entrenar a {entrada.get('n')} en nv {nivel} cuesta {money(coste)} y tienes "
+            f"{money(int(perfil.get('coins', 0)))}."
+        )
+    perfil["coins"] = int(perfil.get("coins", 0) or 0) - coste
+    entrada["lvl"] = nivel + 1
+    _rpg_sumar_xp(perfil, 10)
+    save_data(force=True)
+    await message.reply_text(
+        f"🏋️ {entrada.get('n')} subió al nivel {nivel + 1}.\n"
+        f"💰 -{money(coste)} monedas · 💪 Poder: {_rpg_poder_personaje(entrada):,}\n"
+        f"💼 Cartera: {money(int(perfil['coins']))}"
+    )
+
+
+async def cmd_duelo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Duelo con otro jugador por una apuesta opcional."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    uid_yo = str(getattr(update.effective_user, "id", 0) or 0)
+    partes = list(context.args or [])
+    respuesta = getattr(message, "reply_to_message", None)
+    if respuesta is not None and getattr(respuesta, "from_user", None) is not None:
+        uid_rival, nombre_rival = _rpg_objetivo(update, "")
+        apuesta_txt = partes[0] if partes else "100"
+    else:
+        if not partes:
+            raise CommandError("Uso: /duelo <@usuario|ID> [apuesta]  (o responde a su mensaje)")
+        uid_rival, nombre_rival = _rpg_objetivo(update, partes[0])
+        apuesta_txt = partes[1] if len(partes) > 1 else "100"
+    if not uid_rival or uid_rival == "0":
+        raise CommandError("No reconozco a ese rival.")
+    if uid_rival == uid_yo:
+        raise CommandError("No puedes duelarte contigo mismo… o sí, pero no cuenta.")
+    espera = _rpg_espera(perfil, "duelo", RPG_DUELO_ESPERA)
+    if espera:
+        raise CommandError(f"Estás agotado de tanto pelear. Espera {_rpg_tiempo(espera)}.")
+    if not (perfil.get("chars") or {}):
+        raise CommandError("Necesitas al menos un personaje para pelear. Prueba /gacha.")
+    rival = _rpg_por_id(uid_rival, nombre_rival)
+    if not (rival.get("chars") or {}):
+        raise CommandError(
+            f"{rival.get('nombre') or 'Ese jugador'} todavía no tiene personajes: que tire /gacha."
+        )
+    if not apuesta_txt.isdigit():
+        raise CommandError("La apuesta tiene que ser un número entero de monedas.")
+    apuesta = int(apuesta_txt)
+    if apuesta < 10:
+        raise CommandError("La apuesta mínima es de 10 monedas.")
+    if int(perfil.get("coins", 0) or 0) < apuesta:
+        raise CommandError(
+            f"No tienes {money(apuesta)} en la cartera (en el banco no cuenta)."
+        )
+    if int(rival.get("coins", 0) or 0) < apuesta:
+        raise CommandError(
+            f"{rival.get('nombre') or 'El rival'} no tiene {money(apuesta)} en la cartera."
+        )
+    poder_yo = _rpg_poder_total(perfil)
+    poder_rival = _rpg_poder_total(rival)
+    gane = random.random() < poder_yo / max(1, poder_yo + poder_rival)
+    ganador, perdedor = (perfil, rival) if gane else (rival, perfil)
+    ganador["coins"] = int(ganador.get("coins", 0) or 0) + apuesta
+    perdedor["coins"] = int(perdedor.get("coins", 0) or 0) - apuesta
+    perfil["duelos"] = int(perfil.get("duelos", 0) or 0) + 1
+    rival["duelos"] = int(rival.get("duelos", 0) or 0) + 1
+    if gane:
+        perfil["victorias"] = int(perfil.get("victorias", 0) or 0) + 1
+        _rpg_sumar_xp(perfil, 35)
+    else:
+        rival["victorias"] = int(rival.get("victorias", 0) or 0) + 1
+        _rpg_sumar_xp(rival, 35)
+    _rpg_marcar(perfil, "duelo")
+    save_data(force=True)
+    lineas = [
+        "⚔️ DUELO",
+        f"{perfil.get('nombre') or 'Tú'} ({poder_yo:,}) vs "
+        f"{rival.get('nombre') or 'rival'} ({poder_rival:,})",
+        "",
+        f"🏆 Ganó {ganador.get('nombre') or 'el rival'} y se llevó {money(apuesta)} monedas.",
+        f"💼 Tu cartera: {money(int(perfil['coins']))}",
+    ]
+    await message.reply_text("\n".join(lineas))
+
+
+async def cmd_banco(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Guarda monedas en el banco o sácalas a la cartera."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    partes = list(context.args or [])
+    if len(partes) < 2:
+        raise CommandError(
+            "Uso: /banco <depositar|retirar> <cantidad|todo>\n"
+            f"💰 Cartera: {money(int(perfil.get('coins', 0) or 0))} · "
+            f"🏦 Banco: {money(int(perfil.get('bank', 0) or 0))}"
+        )
+    accion = fold(partes[0])
+    cantidad_txt = partes[1].lower()
+    cartera = int(perfil.get("coins", 0) or 0)
+    banco = int(perfil.get("bank", 0) or 0)
+    if accion in ("depositar", "deposito", "guardar", "meter"):
+        disponible = cartera
+    elif accion in ("retirar", "retiro", "sacar"):
+        disponible = banco
+    else:
+        raise CommandError("Dime «depositar» o «retirar». Ejemplo: /banco depositar 500")
+    if cantidad_txt in ("todo", "all", "max"):
+        cantidad = disponible
+    elif cantidad_txt.isdigit():
+        cantidad = int(cantidad_txt)
+    else:
+        raise CommandError("La cantidad tiene que ser un número o «todo».")
+    if cantidad <= 0:
+        raise CommandError("Cantidad no válida.")
+    if cantidad > disponible:
+        raise CommandError(f"Solo tienes {money(disponible)} para eso.")
+    if accion in ("depositar", "deposito", "guardar", "meter"):
+        perfil["coins"] = cartera - cantidad
+        perfil["bank"] = banco + cantidad
+        hechos = f"🏦 Guardaste {money(cantidad)} monedas en el banco."
+    else:
+        perfil["bank"] = banco - cantidad
+        perfil["coins"] = cartera + cantidad
+        hechos = f"💸 Sacaste {money(cantidad)} monedas del banco."
+    save_data(force=True)
+    await message.reply_text(
+        f"{hechos}\n💰 Cartera: {money(int(perfil['coins']))} · "
+        f"🏦 Banco: {money(int(perfil['bank']))}"
+    )
+
+
+async def cmd_pagar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Transfiere monedas de tu cartera a otro jugador."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    partes = list(context.args or [])
+    respuesta = getattr(message, "reply_to_message", None)
+    if respuesta is not None and getattr(respuesta, "from_user", None) is not None:
+        uid, nombre = _rpg_objetivo(update, "")
+        cantidad_txt = partes[0] if partes else ""
+    else:
+        if len(partes) < 2:
+            raise CommandError("Uso: /pagar <@usuario|ID> <cantidad>  (o responde a su mensaje)")
+        uid, nombre = _rpg_objetivo(update, partes[0])
+        cantidad_txt = partes[1]
+    if uid == str(getattr(update.effective_user, "id", 0) or 0):
+        raise CommandError("Pagarte a ti mismo no cambia nada.")
+    if not cantidad_txt.isdigit() or int(cantidad_txt) <= 0:
+        raise CommandError("La cantidad tiene que ser un número entero mayor que cero.")
+    cantidad = int(cantidad_txt)
+    if int(perfil.get("coins", 0) or 0) < cantidad:
+        raise CommandError(f"No tienes {money(cantidad)} en la cartera.")
+    otro = _rpg_por_id(uid, nombre)
+    perfil["coins"] = int(perfil.get("coins", 0) or 0) - cantidad
+    otro["coins"] = int(otro.get("coins", 0) or 0) + cantidad
+    save_data(force=True)
+    await message.reply_text(
+        f"💸 Le pagaste {money(cantidad)} monedas a {otro.get('nombre') or uid}.\n"
+        f"💰 Tu cartera: {money(int(perfil['coins']))}"
+    )
+
+
+async def cmd_apostar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Cara o cruz por monedas."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    partes = list(context.args or [])
+    if not partes:
+        raise CommandError("Uso: /apostar <cantidad>   (ej. /apostar 200)")
+    eleccion = "cara"
+    if not partes[0].isdigit():
+        raise CommandError("Uso: /apostar <cantidad> [cara|cruz]")
+    cantidad = int(partes[0])
+    if len(partes) > 1 and fold(partes[1]) in ("cara", "cruz"):
+        eleccion = fold(partes[1])
+    if cantidad < 10:
+        raise CommandError("La apuesta mínima es de 10 monedas.")
+    if int(perfil.get("coins", 0) or 0) < cantidad:
+        raise CommandError(f"No tienes {money(cantidad)} en la cartera.")
+    resultado = random.choice(("cara", "cruz"))
+    gane = resultado == eleccion
+    if gane:
+        perfil["coins"] = int(perfil.get("coins", 0) or 0) + cantidad
+        _rpg_sumar_xp(perfil, 8)
+    else:
+        perfil["coins"] = int(perfil.get("coins", 0) or 0) - cantidad
+    save_data(force=True)
+    await message.reply_text(
+        f"🪙 Salió {resultado}." + ("\n🎉 ¡Ganaste!" if gane else "\n💔 Perdiste.")
+        + f"\n💰 Cartera: {money(int(perfil['coins']))}"
+    )
+
+
+async def cmd_casar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Boda entre dos jugadores: hace falta anillo y estar solteros."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    texto = " ".join(context.args).strip() if context.args else ""
+    respuesta = getattr(message, "reply_to_message", None)
+    if respuesta is None or getattr(respuesta, "from_user", None) is None:
+        if not texto:
+            raise CommandError("Uso: /casar <@usuario|ID>  (o responde a su mensaje)")
+    uid, nombre = _rpg_objetivo(update, texto)
+    if uid == str(getattr(update.effective_user, "id", 0) or 0):
+        raise CommandError("Casarte contigo mismo es triste hasta para un bot.")
+    if perfil.get("pareja"):
+        raise CommandError("Ya estás casado. Usa /divorciar primero.")
+    otro = _rpg_por_id(uid, nombre)
+    if otro.get("pareja"):
+        raise CommandError(f"{otro.get('nombre') or 'Esa persona'} ya tiene pareja.")
+    if int((perfil.get("inv") or {}).get("anillo", 0) or 0) <= 0:
+        raise CommandError("Necesitas un 💍 Anillo de compromiso (5 000 monedas en /tienda).")
+    inv = perfil.setdefault("inv", {})
+    inv["anillo"] = int(inv.get("anillo", 0) or 0) - 1
+    if not inv["anillo"]:
+        inv.pop("anillo", None)
+    perfil["pareja"] = uid
+    otro["pareja"] = str(getattr(update.effective_user, "id", 0) or 0)
+    perfil["coins"] = int(perfil.get("coins", 0) or 0) + 500
+    otro["coins"] = int(otro.get("coins", 0) or 0) + 500
+    _rpg_sumar_xp(perfil, 100)
+    _rpg_sumar_xp(otro, 100)
+    save_data(force=True)
+    await message.reply_text(
+        f"💍 ¡{perfil.get('nombre') or 'Tú'} y {otro.get('nombre') or uid} se casaron!\n"
+        "🎁 +500 monedas y +100 XP para los dos."
+    )
+
+
+async def cmd_divorciar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Rompe el compromiso (solo la parte que lo pide)."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    pareja = str(perfil.get("pareja") or "")
+    if not pareja:
+        raise CommandError("No estás casado con nadie. Disfruta la soltería.")
+    otro = _rpg_usuarios().get(pareja)
+    perfil["pareja"] = ""
+    if isinstance(otro, dict):
+        otro["pareja"] = ""
+    save_data(force=True)
+    await message.reply_text("💔 Divorcio hecho. Ya puedes volver a /casar (con anillo nuevo).")
+
+
+async def cmd_pareja(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Quién es tu pareja y qué poder tienen juntos."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    pareja = str(perfil.get("pareja") or "")
+    if not pareja:
+        raise CommandError("Estás soltero. Compra un 💍 anillo en /tienda y usa /casar.")
+    otro = _rpg_usuarios().get(pareja) or {}
+    juntos = _rpg_poder_total(perfil) + _rpg_poder_total(otro if isinstance(otro, dict) else {})
+    await message.reply_text(
+        f"💍 Estás con {str(otro.get('nombre') or pareja)[:40]}.\n"
+        f"⚔️ Poder en pareja: {juntos:,}"
+    )
+
+
+async def cmd_regalar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Le regala uno de tus personajes a otra persona."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    partes = list(context.args or [])
+    respuesta = getattr(message, "reply_to_message", None)
+    if respuesta is not None and getattr(respuesta, "from_user", None) is not None:
+        uid, nombre = _rpg_objetivo(update, "")
+        nombre_personaje = " ".join(partes)
+    else:
+        if len(partes) < 2:
+            raise CommandError(
+                "Uso: /regalar <personaje> <@usuario|ID>  (o responde a su mensaje)"
+            )
+        uid, nombre = _rpg_objetivo(update, partes[-1])
+        nombre_personaje = " ".join(partes[:-1])
+    if uid == str(getattr(update.effective_user, "id", 0) or 0):
+        raise CommandError("Regalártelo a ti mismo no tiene gracia.")
+    buscado = fold(nombre_personaje)
+    llave = ""
+    entrada: dict | None = None
+    for clave, valor in (perfil.get("chars") or {}).items():
+        if isinstance(valor, dict) and (
+            fold(str(valor.get("n") or "")) == buscado
+            or buscado in fold(str(valor.get("n") or ""))
+        ):
+            llave, entrada = clave, valor
+            break
+    if entrada is None:
+        raise CommandError(f"No tienes a «{nombre_personaje[:30]}». Mira /waifus.")
+    otro = _rpg_por_id(uid, nombre)
+    (perfil.get("chars") or {}).pop(llave, None)
+    otro.setdefault("chars", {})[llave] = entrada
+    save_data(force=True)
+    await message.reply_text(
+        f"🎁 Le regalaste a {entrada.get('n')} a {otro.get('nombre') or uid}.\n"
+        f"🎴 Te quedan {len(perfil.get('chars') or {})} personaje(s)."
+    )
+
+
+async def cmd_vender(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Vende un personaje por monedas (más nivel, más vale)."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    texto = require_args(context, "/vender <personaje>")
+    buscado = fold(texto)
+    llave = ""
+    entrada: dict | None = None
+    for clave, valor in (perfil.get("chars") or {}).items():
+        if isinstance(valor, dict) and (
+            fold(str(valor.get("n") or "")) == buscado
+            or buscado in fold(str(valor.get("n") or ""))
+        ):
+            llave, entrada = clave, valor
+            break
+    if entrada is None:
+        raise CommandError(f"No tienes a «{texto[:30]}». Mira /waifus.")
+    datos = RAREZAS.get(str(entrada.get("r"))) or RAREZAS["comun"]
+    nivel = max(1, int(entrada.get("lvl", 1) or 1))
+    precio = int(int(datos["valor"]) * (1 + (nivel - 1) * 0.15))
+    (perfil.get("chars") or {}).pop(llave, None)
+    perfil["coins"] = int(perfil.get("coins", 0) or 0) + precio
+    save_data(force=True)
+    await message.reply_text(
+        f"💸 Vendiste a {entrada.get('n')} por {money(precio)} monedas.\n"
+        f"💰 Cartera: {money(int(perfil['coins']))}"
+    )
+
+
+async def cmd_logros(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Lista de logros con lo que llevas hecho."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    hechos = 0
+    lineas = ["🏆 LOGROS DEL RPG", ""]
+    for _clave, titulo, descripcion, prueba in RPG_LOGROS:
+        try:
+            cumple = bool(prueba(perfil))
+        except (TypeError, ValueError, KeyError, AttributeError):
+            cumple = False
+        hechos += 1 if cumple else 0
+        lineas.append(f"{'✅' if cumple else '⬜'} {titulo} — {descripcion}")
+    lineas += ["", f"📊 {hechos} de {len(RPG_LOGROS)} completados"]
+    await message.reply_text(truncate("\n".join(lineas)))
+
+
+async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Ranking del RPG por dinero, nivel o colección."""
+    message = update.effective_message
+    perfil = _rpg_usuario(update)
+    modo = fold(" ".join(context.args)) if context.args else "dinero"
+    if modo in ("nivel", "xp"):
+        clave = lambda item: int(item.get("xp", 0) or 0)
+        titulo = "🏅 TOP POR NIVEL"
+        valor = lambda item: f"nivel {_rpg_nivel_info(item.get('xp', 0))[0]}"
+    elif modo in ("waifus", "personajes", "coleccion", "colección"):
+        clave = lambda item: len(item.get("chars") or {})
+        titulo = "🎴 TOP POR COLECCIÓN"
+        valor = lambda item: f"{len(item.get('chars') or {})} personaje(s)"
+    else:
+        clave = lambda item: _rpg_total(item)
+        titulo = "💰 TOP POR FORTUNA"
+        valor = lambda item: f"{money(_rpg_total(item))} monedas"
+    usuarios = _rpg_usuarios()
+    jugadores = [
+        item
+        for item in usuarios.values()
+        if isinstance(item, dict) and item.get("nombre") and clave(item) > 0
+    ]
+    if not jugadores:
+        raise CommandError("Todavía nadie juega. Sé el primero con /rpg.")
+    jugadores.sort(key=clave, reverse=True)
+    lineas = [titulo, ""]
+    for puesto, item in enumerate(jugadores[:10], 1):
+        medalla = {1: "🥇", 2: "🥈", 3: "🥉"}.get(puesto, f"{puesto}.")
+        yo = " ← tú" if item is perfil else ""
+        lineas.append(f"{medalla} {str(item.get('nombre'))[:30]} · {valor(item)}{yo}")
+    lineas += ["", "También: /top nivel · /top waifus"]
+    await message.reply_text(truncate("\n".join(lineas)))
+
+
 HANDLERS = {
     "start": cmd_start,
     "menu": cmd_menu,
@@ -11677,6 +12994,29 @@ HANDLERS = {
     "apistatus": cmd_apistatus,
     "antilink": cmd_antilink,
     "echo": cmd_echo,
+    "rpg": cmd_rpg,
+    "diario": cmd_diario,
+    "trabajar": cmd_trabajar,
+    "aventura": cmd_aventura,
+    "gacha": cmd_gacha,
+    "waifus": cmd_waifus,
+    "waifu": cmd_waifu,
+    "tienda": cmd_tienda,
+    "comprar": cmd_comprar,
+    "inventario": cmd_inventario,
+    "usar": cmd_usar,
+    "entrenar": cmd_entrenar,
+    "duelo": cmd_duelo,
+    "banco": cmd_banco,
+    "pagar": cmd_pagar,
+    "apostar": cmd_apostar,
+    "casar": cmd_casar,
+    "divorciar": cmd_divorciar,
+    "pareja": cmd_pareja,
+    "regalar": cmd_regalar,
+    "vender": cmd_vender,
+    "logros": cmd_logros,
+    "top": cmd_top,
 }
 
 
