@@ -85,7 +85,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.47"
+VERSION = "3.48"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -231,7 +231,11 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("facebook", " <enlace>", "descarga un vídeo de Facebook"),
     ("tiktok", " <enlace|búsqueda>", "descarga o busca vídeos de TikTok"),
     ("fbstalk", " <enlace>", "info de un vídeo o perfil de Facebook"),
-    ("mediafire", " <enlace>", "descarga un archivo de MediaFire"),
+    (
+        "mediafire",
+        " <enlace> [número|all]",
+        "descarga un archivo o una carpeta de MediaFire",
+    ),
     ("terabox", " <enlace> [número]", "descarga un archivo de TeraBox"),
     ("oploverz", " <anime> [ep12]", "busca un anime en Oploverz y te manda el archivo"),
     ("tourl", " <url>", "sube un archivo y devuelve enlaces"),
@@ -6262,19 +6266,34 @@ def _mediafire_blocking(link: str) -> dict:
         download = "https:" + download
     name = _mediafire_group(r'<div class="filename">([^<]+)</div>', page)
     if not name:
+        # El nombre va al final del enlace firmado (…/clave/archivo.zip).
+        name = unquote(urlsplit(download).path.rstrip("/").split("/")[-1]).strip()
+    if not name:
         name = Path(unquote(url.split("?")[0].rstrip("/").split("/")[-1])).name
     size_text = _mediafire_group(r"Download \(([^)]+)\)", page)
     return {"download": download, "name": name or "mediafire", "size_text": size_text}
 
 
 async def cmd_mediafire(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    link = require_args(
+    raw = require_args(
         context,
-        "/mediafire <enlace del archivo>   ej. "
-        "/mediafire https://www.mediafire.com/file/xxxx/archivo.zip/file",
+        "/mediafire <enlace del archivo o de la carpeta> [número|all]   ej.\n"
+        "/mediafire https://www.mediafire.com/file/xxxx/archivo.zip/file\n"
+        "/mediafire https://www.mediafire.com/folder/xxxx/libros all",
     )
+    chunks = raw.split()
+    link = chunks[0]
+    extra = " ".join(chunks[1:])
+    if not re.match(r"^[a-z][a-z0-9+.-]*://", link, re.I):
+        link = "https://" + link.lstrip("/")
+    if _mediafire_es(link) and _mediafire_parte(link):
+        await _mediafire_descargar(update, link, extra)
+        return
     if not MEDIAFIRE_FILE.match(link.strip()):
-        raise CommandError("Mándame un enlace de archivo de MediaFire (mediafire.com/file/…).")
+        raise CommandError(
+            "Mándame un enlace de MediaFire (mediafire.com/file/… o "
+            "mediafire.com/folder/…)."
+        )
     try:
         info = await asyncio.to_thread(_mediafire_blocking, link)
     except (HTTPError, URLError, TimeoutError, OSError) as exc:
@@ -10139,6 +10158,10 @@ REDES_AYUDA = (
     "página si hay muchas entradas), siempre uno por uno. Y con "
     "/descargar <enlace> all bajo todo: carpeta por carpeta y archivo a "
     "archivo, también lo que haya en las subcarpetas.\n\n"
+    "Carpetas de MediaFire: igual, /mediafire <enlace de la carpeta> te "
+    "enseña el contenido con botones (dentro de la carpeta se queda en el "
+    "mismo mensaje, ◀️ ▶️ para las páginas) y «todo» o "
+    "/mediafire <enlace> all baja también las subcarpetas, una por una.\n\n"
     "Atajos: /reddit /discord /x /threads /vimeo /twitch /soundcloud "
     "/dailymotion /rumble /bilibili\n"
     "Ya dentro: /mp3 /mp4 /tiktok /instagram /facebook /terabox /mediafire."
@@ -10828,6 +10851,508 @@ async def on_gdrive_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await message.reply_text(f"⚠️ {exc}")
 
 
+# --------------------------------------------------------------------------
+# MediaFire: carpetas públicas, con la API 1.4 (sin clave) y el listado con
+# botones igual que en Google Drive. Esa API entrega los archivos y las
+# subcarpetas en JSON; el enlace de descarga directa sigue saliendo de la
+# página del archivo, que es la que lo firma.
+# --------------------------------------------------------------------------
+MF_API = "https://www.mediafire.com/api/1.4/folder/get_content.php"
+MF_MAX_FILES = 10  # archivos que manda de una vez
+MF_PAGINA = 10  # entradas por página del listado (con ◀️ ▶️)
+MF_TODO_MAX = 150  # archivos que manda con «all» (tope de seguridad)
+MF_TODO_CARPETAS = 150  # carpetas que recorre con «all»
+MF_TODO_DEPTH = 8  # niveles que baja con «all»
+MF_PAUSA = 2.0  # segundos entre archivo y archivo para no saturar el chat
+MF_TIMEOUT = 40
+MF_MAX_CHUNKS = 40  # tandas de 100 entradas por carpeta
+# Igual que en Drive: el identificador no cabe en callback_data (64 bytes).
+_MF_PEDIDOS: dict[str, dict] = {}
+MEDIAFIRE_DOMINIOS = ("mediafire.com",)
+MEDIAFIRE_RUTA = re.compile(r"/(folder|file|file_premium|view)/([A-Za-z0-9]{4,})", re.I)
+
+
+def _mediafire_es(url: str) -> bool:
+    host = _redes_host(url)
+    return any(host == d or host.endswith("." + d) for d in MEDIAFIRE_DOMINIOS)
+
+
+def _mediafire_parte(url: str) -> tuple[str, str] | None:
+    """(«folder» o «file», clave) de un enlace de MediaFire, o None."""
+    path = urlsplit(url).path or ""
+    found = MEDIAFIRE_RUTA.search(path)
+    if not found:
+        return None
+    kind = "folder" if found.group(1).lower() == "folder" else "file"
+    return kind, found.group(2)
+
+
+def _mediafire_api(folder_key: str, tipo: str, chunk: int = 1) -> dict:
+    """Una tanda del contenido de una carpeta pública (100 entradas)."""
+    url = _build_url(
+        MF_API,
+        {
+            "folder_key": folder_key,
+            "content_type": tipo,
+            "chunk": chunk,
+            "response_format": "json",
+            "version": "1.5",
+        },
+    )
+    status, body, _ = _fetch_url(url, "application/json", MF_TIMEOUT)
+    if status != 200 or not body:
+        raise CommandError(f"MediaFire respondió HTTP {status} al abrir esa carpeta.")
+    try:
+        data = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        raise CommandError("MediaFire devolvió algo que no es JSON.")
+    response = (data if isinstance(data, dict) else {}).get("response") or {}
+    content = response.get("folder_content")
+    if not isinstance(content, dict):
+        detail = str(response.get("message") or "sin detalle")
+        if "access denied" in detail.lower():
+            raise CommandError(
+                "Esa carpeta de MediaFire no es pública o ya no existe."
+            )
+        raise CommandError(f"MediaFire no me dio esa carpeta ({detail}).")
+    return content
+
+
+def _mediafire_listar(folder_key: str) -> list[dict]:
+    """Entradas de una carpeta pública: clave, nombre, si es carpeta y peso."""
+    entries: list[dict] = []
+    for tipo in ("folders", "files"):
+        chunk = 1
+        while chunk <= MF_MAX_CHUNKS:
+            try:
+                content = _mediafire_api(folder_key, tipo, chunk)
+            except CommandError:
+                if chunk == 1:
+                    raise
+                break
+            items = content.get(tipo) or []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if tipo == "folders":
+                    key = str(item.get("folderkey") or "")
+                    if not key:
+                        continue
+                    entries.append(
+                        {
+                            "id": key,
+                            "name": str(item.get("name") or "sin nombre"),
+                            "folder": True,
+                        }
+                    )
+                    continue
+                key = str(item.get("quickkey") or "")
+                if not key:
+                    continue
+                links = item.get("links") if isinstance(item.get("links"), dict) else {}
+                entries.append(
+                    {
+                        "id": key,
+                        "name": str(item.get("filename") or "sin nombre"),
+                        "folder": False,
+                        "link": str(links.get("normal_download") or ""),
+                        "size": str(item.get("size") or ""),
+                    }
+                )
+            if str(content.get("more_chunks") or "no") != "yes" or not items:
+                break
+            chunk += 1
+    return entries
+
+
+def _mediafire_arbol(folder_key: str, nombre: str = "") -> list[dict]:
+    """Todos los archivos de una carpeta y de sus subcarpetas, en orden."""
+    pending: list[tuple[str, str, int]] = [(folder_key, nombre, 0)]
+    files: list[dict] = []
+    visited = 0
+    while pending and visited < MF_TODO_CARPETAS:
+        if len(files) >= MF_TODO_MAX:
+            break
+        current, ruta, level = pending.pop(0)
+        visited += 1
+        try:
+            entries = _mediafire_listar(current)
+        except CommandError:
+            continue
+        for item in entries:
+            if item["folder"]:
+                if level < MF_TODO_DEPTH:
+                    sub = f"{ruta} / {item['name']}" if ruta else item["name"]
+                    pending.append((item["id"], sub, level + 1))
+                continue
+            if len(files) >= MF_TODO_MAX:
+                break
+            files.append({**item, "ruta": ruta})
+    return files
+
+
+def _mediafire_directo(item: dict) -> str:
+    """Enlace directo que MediaFire firma para un archivo de la carpeta."""
+    link = (item.get("link") or "").strip()
+    if link and _redes_host(link).startswith("download"):
+        return link
+    if not link:
+        key = quote(str(item["id"]), safe="")
+        link = f"https://www.mediafire.com/file/{key}/file"
+    return _mediafire_blocking(link)["download"]
+
+
+def _mediafire_bajar(item: dict, folder: str, job: DownloadJob) -> Path:
+    """Baja un archivo público de MediaFire al disco, con progreso."""
+    name = (item.get("name") or "").strip()
+    job.stage = f"MediaFire · enlace de {(name or 'el archivo')[:40]}"
+    direct = _mediafire_directo(item)
+    target = Path(folder) / _gdrive_nombre(name or str(item["id"]))
+    headers = {"User-Agent": USER_AGENT, "Referer": "https://www.mediafire.com/"}
+    job.stage = f"Descargando {(name or 'el archivo')[:50]}"
+    try:
+        with urlopen(Request(direct, headers=headers), timeout=MF_TIMEOUT) as response:
+            kind = (response.headers.get("Content-Type") or "").lower()
+            if "text/html" in kind:
+                raise CommandError(
+                    "MediaFire devolvió una página en vez del archivo "
+                    "(¿el enlace caducó o el archivo está bloqueado?)."
+                )
+            total = int(response.headers.get("Content-Length") or 0)
+            done = 0
+            with target.open("wb") as handle:
+                while True:
+                    if job.cancelled:
+                        raise DownloadCancelled("Descarga cancelada ⛔️")
+                    chunk = response.read(512 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    done += len(chunk)
+                    job.track(done, total)
+    except DownloadCancelled:
+        raise
+    except CommandError:
+        raise
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+        raise CommandError(f"MediaFire no dejó bajar el archivo ({exc}).")
+    if not (target.is_file() and target.stat().st_size):
+        raise CommandError("MediaFire entregó el archivo vacío.")
+    return target
+
+
+def _mediafire_paginas(entries: list[dict]) -> int:
+    """Cuántas páginas ocupa el listado de una carpeta."""
+    return max(1, (len(entries) + MF_PAGINA - 1) // MF_PAGINA)
+
+
+def _mediafire_peso(item: dict) -> str:
+    try:
+        size = int(item.get("size") or 0)
+    except (TypeError, ValueError):
+        return ""
+    return f" · {_oplo_size(size)}" if size else ""
+
+
+def mediafire_folder_url(folder_key: str) -> str:
+    return f"https://www.mediafire.com/folder/{folder_key}"
+
+
+def _mediafire_mensaje(
+    nombre: str, entries: list[dict], folder_key: str, page: int = 0
+) -> str:
+    """Listado numerado de una página de la carpeta, con la pista para seguir."""
+    total = _mediafire_paginas(entries)
+    page = max(0, min(page, total - 1))
+    window = entries[page * MF_PAGINA : (page + 1) * MF_PAGINA]
+    folders = sum(1 for item in entries if item["folder"])
+    files = len(entries) - folders
+    lines = [f"📁 {nombre[:120]}", f"📂 {folders} carpeta(s) · 📄 {files} archivo(s)"]
+    if total > 1:
+        lines.append(f"Página {page + 1} de {total}")
+    lines.append("")
+    for offset, item in enumerate(window):
+        index = page * MF_PAGINA + offset + 1
+        icon = "📂" if item["folder"] else "📄"
+        peso = "" if item["folder"] else _mediafire_peso(item)
+        lines.append(f"{index}. {icon} {item['name'][:80]}{peso}")
+    if total > 1:
+        lines.append("")
+        lines.append("◀️ ▶️ para pasar de página.")
+    lines.append("")
+    if files:
+        lines.append("👇 Toca abajo el archivo que quieras o «todo» para bajarlos todos.")
+    else:
+        lines.append("👇 Toca abajo la carpeta que quieras abrir.")
+    lines.append(f"También puedes escribirlo: /mediafire {mediafire_folder_url(folder_key)} <número>")
+    return truncate("\n".join(lines), 3800)
+
+
+def _mediafire_botones(
+    entries: list[dict], folder_key: str, page: int = 0, nombre: str = ""
+) -> InlineKeyboardMarkup | None:
+    """Botones de una página: archivos, carpetas, «todo» y ◀️ ▶️ si hace falta."""
+    if len(_MF_PEDIDOS) > 800:
+        _MF_PEDIDOS.clear()
+    total = _mediafire_paginas(entries)
+    page = max(0, min(page, total - 1))
+    window = entries[page * MF_PAGINA : (page + 1) * MF_PAGINA]
+    rows: list[list[InlineKeyboardButton]] = []
+    for offset, item in enumerate(window):
+        index = page * MF_PAGINA + offset + 1
+        token = uuid.uuid4().hex[:8]
+        _MF_PEDIDOS[token] = {
+            "kind": "folder" if item["folder"] else "file",
+            "id": item["id"],
+            "name": item["name"],
+            "link": item.get("link") or "",
+        }
+        icon = "📂" if item["folder"] else "📄"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{icon} {index}. {item['name']}"[:64], callback_data=f"mf:{token}"
+                )
+            ]
+        )
+    if any(not item["folder"] for item in entries):
+        token = uuid.uuid4().hex[:8]
+        _MF_PEDIDOS[token] = {"kind": "all", "id": folder_key, "name": "todo"}
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "⬇️ Descargar todo (carpetas incluidas)", callback_data=f"mf:{token}"
+                )
+            ]
+        )
+    if total > 1:
+        nav: list[InlineKeyboardButton] = []
+        for target, etiqueta in ((page - 1, "◀️ Anterior"), (page + 1, "Siguiente ▶️")):
+            if not 0 <= target < total:
+                continue
+            token = uuid.uuid4().hex[:8]
+            _MF_PEDIDOS[token] = {
+                "kind": "page",
+                "id": folder_key,
+                "name": nombre,
+                "page": target,
+                "entries": entries,
+            }
+            nav.append(InlineKeyboardButton(etiqueta, callback_data=f"mf:{token}"))
+        rows.append(nav)
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+async def _mediafire_mandar(
+    update: Update,
+    files: list[dict],
+    etiqueta: str,
+    limite: int | None = MF_MAX_FILES,
+) -> None:
+    """Manda los archivos uno por uno y con una pausa, para no saturar el chat."""
+    message = update.effective_message
+    total = len(files) if limite is None else min(len(files), limite)
+    if len(files) > total:
+        await message.reply_text(
+            f"Esa carpeta tiene {len(files)} archivos; te mando los primeros "
+            f"{total}, uno por uno, y los demás quedan en los botones."
+        )
+    async with download_task(update, etiqueta) as job:
+        with tempfile.TemporaryDirectory(prefix="mediafire-") as folder:
+            for index, item in enumerate(files[:total], 1):
+                _dl_check(job)
+                ruta = (item.get("ruta") or "").strip()
+                sitio = f" · {ruta[:30]}" if ruta else ""
+                job.stage = f"MediaFire · archivo {index}/{total}{sitio}"
+                path = await asyncio.to_thread(_mediafire_bajar, item, folder, job)
+                _dl_check(job)
+                info = {
+                    "title": path.stem[:150],
+                    "ext": path.suffix.lstrip(".").lower(),
+                    "extractor_key": f"MediaFire · {index}/{total}{sitio}",
+                }
+                await _redes_entregar(message, job, {"path": path, "info": info})
+                path.unlink(missing_ok=True)
+                if index < total:
+                    job.stage = f"MediaFire · {index}/{total} · siguiente"
+                    await asyncio.sleep(MF_PAUSA)
+
+
+async def _mediafire_bajar_todo(
+    update: Update, folder_key: str, nombre: str = ""
+) -> None:
+    """«all»: baja todo, carpeta por carpeta y archivo por archivo."""
+    message = update.effective_message
+    files = await asyncio.to_thread(_mediafire_arbol, folder_key, nombre)
+    if not files:
+        raise CommandError("No encontré archivos dentro de esa carpeta.")
+    rutas: list[str] = []
+    for item in files:
+        ruta = item.get("ruta") or ""
+        if ruta not in rutas:
+            rutas.append(ruta)
+    carpetas = max(1, len([ruta for ruta in rutas if ruta]))
+    aviso = [
+        f"⬇️ {len(files)} archivo(s) en {carpetas} carpeta(s).",
+        "Te los mando uno por uno, carpeta por carpeta.",
+    ]
+    if len(files) >= MF_TODO_MAX:
+        aviso.append(
+            f"(Me quedo con los primeros {MF_TODO_MAX}; para el resto "
+            "pásame la carpeta concreta.)"
+        )
+    await message.reply_text("\n".join(aviso))
+    await _mediafire_mandar(update, files, "MediaFire · todo", limite=None)
+
+
+async def _mediafire_descargar(update: Update, link: str, extra: str) -> None:
+    """Tronco de /mediafire y /descargar para enlaces de MediaFire."""
+    message = update.effective_message
+    part = _mediafire_parte(link)
+    if not part:
+        raise CommandError(
+            "Ese enlace de MediaFire no trae archivo ni carpeta. Copia el "
+            "enlace completo (mediafire.com/folder/… o mediafire.com/file/…)."
+        )
+    kind, ident = part
+    if kind == "file":
+        info = await asyncio.to_thread(_mediafire_blocking, link)
+        await _mediafire_mandar(
+            update,
+            [
+                {
+                    "id": ident,
+                    "name": info["name"],
+                    "folder": False,
+                    "link": info["download"],
+                }
+            ],
+            f"MediaFire · {info['name'][:40]}",
+        )
+        return
+    choice = (extra or "").strip().lower()
+    entries = await asyncio.to_thread(_mediafire_listar, ident)
+    if not entries:
+        raise CommandError(
+            "Esa carpeta está vacía o no es pública (en MediaFire: clic derecho "
+            "en la carpeta → «Share folder» → «Anyone with the link»)."
+        )
+    if choice in ("todo", "all", "todos", "*"):
+        await _mediafire_bajar_todo(update, ident)
+        return
+    if choice:
+        try:
+            picked = entries[int(choice) - 1]
+        except (ValueError, IndexError):
+            raise CommandError(
+                f"Elige un número del 1 al {len(entries)} "
+                "(o «all» para bajarlo todo, subcarpetas incluidas)."
+            )
+        if picked["folder"]:
+            inside = await asyncio.to_thread(_mediafire_listar, picked["id"])
+            if not inside:
+                raise CommandError(f"«{picked['name']}» está vacía o no es pública.")
+            await message.reply_text(
+                _mediafire_mensaje(picked["name"], inside, picked["id"]),
+                reply_markup=_mediafire_botones(
+                    inside, picked["id"], nombre=picked["name"]
+                ),
+            )
+            return
+        await _mediafire_mandar(
+            update, [picked], f"MediaFire · {picked['name'][:40]}"
+        )
+        return
+    direct = [item for item in entries if not item["folder"]]
+    if len(entries) == 1 and direct:
+        await _mediafire_mandar(
+            update, direct, f"MediaFire · {direct[0]['name'][:40]}"
+        )
+        return
+    await message.reply_text(
+        _mediafire_mensaje("Carpeta de MediaFire", entries, ident),
+        reply_markup=_mediafire_botones(entries, ident, nombre="Carpeta de MediaFire"),
+    )
+
+
+async def on_mediafire_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Botón del listado de MediaFire: abre la carpeta o manda lo elegido."""
+    query = update.callback_query
+    if query is None:
+        return
+    payload = _MF_PEDIDOS.get((query.data or "")[3:])
+    if not payload:
+        await query.answer(
+            "Ese botón caducó (o el bot se reinició): vuelve a pasar el enlace "
+            "con /mediafire.",
+            show_alert=True,
+        )
+        return
+    message = update.effective_message
+    kind = payload["kind"]
+    try:
+        if kind == "page":
+            entries = payload.get("entries") or []
+            page = int(payload.get("page") or 0)
+            nombre = payload.get("name") or "Carpeta de MediaFire"
+            await query.answer()
+            text = _mediafire_mensaje(nombre, entries, payload["id"], page=page)
+            markup = _mediafire_botones(
+                entries, payload["id"], page=page, nombre=nombre
+            )
+            try:
+                await query.edit_message_text(text, reply_markup=markup)
+            except TelegramError:
+                await message.reply_text(text, reply_markup=markup)
+            return
+        if kind == "folder":
+            await query.answer("📂 Abriendo la carpeta…")
+            inside = await asyncio.to_thread(_mediafire_listar, payload["id"])
+            if not inside:
+                text = (
+                    "Esa carpeta está vacía o no es pública (en MediaFire: "
+                    "«Share folder» → «Anyone with the link»)."
+                )
+                try:
+                    await query.edit_message_text(text)
+                except TelegramError:
+                    await message.reply_text(text)
+                return
+            text = _mediafire_mensaje(payload["name"], inside, payload["id"])
+            markup = _mediafire_botones(inside, payload["id"], nombre=payload["name"])
+            try:
+                await query.edit_message_text(text, reply_markup=markup)
+            except TelegramError:
+                await message.reply_text(text, reply_markup=markup)
+            return
+        await query.answer("⬇️ Preparando la descarga…")
+        if kind == "all":
+            await _mediafire_bajar_todo(
+                update,
+                payload["id"],
+                "" if payload["name"] == "todo" else payload["name"],
+            )
+            return
+        await _mediafire_mandar(
+            update,
+            [
+                {
+                    "id": payload["id"],
+                    "name": payload["name"],
+                    "folder": False,
+                    "link": payload.get("link") or "",
+                }
+            ],
+            f"MediaFire · {payload['name'][:40]}",
+        )
+    except DownloadCancelled:
+        return
+    except CommandError as exc:
+        await message.reply_text(f"⚠️ {exc}")
+
+
 async def _redes_descargar(
     update: Update, context: ContextTypes.DEFAULT_TYPE, plataforma: str
 ) -> None:
@@ -10852,6 +11377,9 @@ async def _redes_descargar(
             )
     if _gdrive_es(link):
         await _gdrive_descargar(update, link, extra)
+        return
+    if _mediafire_es(link):
+        await _mediafire_descargar(update, link, extra)
         return
     if _threads_es(link):
         await _threads_descargar(update, link)
@@ -11097,6 +11625,7 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(on_download_callback, pattern=r"^dl:"))
     application.add_handler(CallbackQueryHandler(on_oplo_send, pattern=r"^op:"))
     application.add_handler(CallbackQueryHandler(on_gdrive_callback, pattern=r"^gd:"))
+    application.add_handler(CallbackQueryHandler(on_mediafire_callback, pattern=r"^mf:"))
     application.add_handler(InlineQueryHandler(on_inline))
 
 
