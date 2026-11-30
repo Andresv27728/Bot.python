@@ -11958,6 +11958,14 @@ def _rpg_mejores(perfil: dict, cuantos: int = RPG_EQUIPO) -> list[dict]:
     return entradas[:cuantos]
 
 
+def _rpg_orden(rareza: object) -> int:
+    """Posición de una rareza; una desconocida cuenta como común."""
+    try:
+        return RPG_ORDEN.index(str(rareza or "comun"))
+    except ValueError:
+        return 0
+
+
 def _rpg_icono(rareza: object) -> str:
     datos = RAREZAS.get(str(rareza or "comun")) or RAREZAS["comun"]
     return f"{datos['icono']} {datos['nombre']}"
@@ -12244,7 +12252,7 @@ async def cmd_gacha(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _rpg_sumar_xp(perfil, 5 * veces)
     save_data(force=True)
     todos = nuevos + repetidos
-    mejores = sorted(todos, key=lambda e: RPG_ORDEN.index(str(e.get("r"))), reverse=True)
+    mejores = sorted(todos, key=lambda e: _rpg_orden(e.get("r")), reverse=True)
     lineas = [f"🎴 GACHA · {veces} tirada(s) · -{money(coste)} monedas", ""]
     for entrada in todos:
         clave = _rpg_clave(str(entrada.get("n")))
@@ -12277,7 +12285,7 @@ async def cmd_waifus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     pagina = max(1, min(pagina, total_paginas))
     entradas = sorted(
         chars.values(),
-        key=lambda e: (RPG_ORDEN.index(str(e.get("r") or "comun")), str(e.get("n"))),
+        key=lambda e: (_rpg_orden(e.get("r")), str(e.get("n"))),
         reverse=True,
     )
     trozo = entradas[(pagina - 1) * por_pagina : pagina * por_pagina]
