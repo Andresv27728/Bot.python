@@ -85,7 +85,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.48"
+VERSION = "3.49"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -10664,44 +10664,194 @@ def drive_folder_url(folder_id: str) -> str:
     return f"https://drive.google.com/drive/folders/{folder_id}"
 
 
+LOTE_BARRA = 12  # cuadros de la barra de progreso del lote
+LOTE_FALLOS = 6  # fallos que caben en el resumen final
+
+
+def _lote_barra(hechos: int, total: int) -> str:
+    """Barra de bloques para ver «cuántos de cuántos» van."""
+    total = max(1, int(total))
+    hechos = max(0, min(int(hechos), total))
+    llenos = int(round(LOTE_BARRA * hechos / total))
+    return "█" * llenos + "░" * (LOTE_BARRA - llenos)
+
+
+def _lote_texto(cabeza: str, hechos: int, total: int, nota: str = "") -> str:
+    """Mensaje del lote: qué se baja, la barra, el porcentaje y el aviso."""
+    total = max(1, int(total))
+    hechos = max(0, min(int(hechos), total))
+    tanto = int(round(100 * hechos / total))
+    lineas = [
+        cabeza,
+        f"{_lote_barra(hechos, total)} {tanto}%",
+        f"📦 {hechos} de {total} archivo(s)",
+    ]
+    if nota:
+        lineas.append(nota)
+    return truncate("\n".join(lineas), 900)
+
+
+async def _lote_editar(panel, texto: str) -> None:
+    """Edita el mensaje del lote sin romper la descarga si Telegram falla."""
+    if panel is None:
+        return
+    try:
+        await panel.edit_text(texto)
+    except RetryAfter as exc:
+        await asyncio.sleep(float(getattr(exc, "retry_after", 3) or 3))
+    except TelegramError:
+        pass
+
+
+async def _lote_mandar(
+    update: Update,
+    files: list[dict],
+    etiqueta: str,
+    bajar,
+    limite: int | None,
+    pausa: float,
+    aviso: str = "",
+    prefijo: str = "lote-",
+) -> None:
+    """Manda los archivos uno por uno, con pausa y barra de progreso.
+
+    Si uno falla (vacío, cuota, enlace caído, Telegram se queja) se apunta en
+    el mismo mensaje y se sigue con el siguiente: un archivo malo no tumba la
+    lista entera.
+    """
+    message = update.effective_message
+    total = len(files) if limite is None else min(len(files), limite)
+    cabeza = aviso.strip() or f"📥 {etiqueta}"
+    if not aviso and len(files) > total:
+        cabeza += f"\n(te mando los primeros {total}, uno por uno)"
+    panel = None
+    if total > 1:
+        panel = await message.reply_text(_lote_texto(cabeza, 0, total, "⏳ Empezando…"))
+    fallos: list[tuple[str, str]] = []
+    enviados = 0
+    vistos = 0
+    arrancado = False
+    cancelado = False
+    job = None
+    try:
+        async with download_task(update, etiqueta) as job:
+            arrancado = True
+            with tempfile.TemporaryDirectory(prefix=prefijo) as folder:
+                for index, item in enumerate(files[:total], 1):
+                    nombre = str(item.get("name") or item.get("id") or "archivo")
+                    ruta = (item.get("ruta") or "").strip()
+                    sitio = f" · {ruta[:30]}" if ruta else ""
+                    job.stage = f"{etiqueta} · archivo {index}/{total}{sitio}"
+                    await _lote_editar(
+                        panel,
+                        _lote_texto(
+                            cabeza, index - 1, total, f"⏳ {index}/{total}: {nombre[:50]}"
+                        ),
+                    )
+                    path = None
+                    try:
+                        path = await asyncio.to_thread(bajar, item, folder, job)
+                        _dl_check(job)
+                        info = {
+                            "title": path.stem[:150],
+                            "ext": path.suffix.lstrip(".").lower(),
+                            "extractor_key": f"{etiqueta} · {index}/{total}{sitio}",
+                        }
+                        await _redes_entregar(message, job, {"path": path, "info": info})
+                        enviados += 1
+                        nota = f"✅ {index}/{total}: {nombre[:50]}"
+                    except DownloadCancelled:
+                        cancelado = True
+                        raise
+                    except (CommandError, TelegramError) as exc:
+                        if isinstance(exc, RetryAfter):
+                            await asyncio.sleep(
+                                float(getattr(exc, "retry_after", 5) or 5)
+                            )
+                        fallos.append((nombre, str(exc) or exc.__class__.__name__))
+                        nota = f"⚠️ {index}/{total}: {nombre[:50]} falló, sigo"
+                    finally:
+                        if path is not None:
+                            path.unlink(missing_ok=True)
+                    vistos = index
+                    await _lote_editar(panel, _lote_texto(cabeza, index, total, nota))
+                    if index < total:
+                        job.stage = f"{etiqueta} · {index}/{total} · siguiente"
+                        await asyncio.sleep(pausa)
+    finally:
+        if job is not None and getattr(job, "cancelled", False):
+            cancelado = True
+        if panel is not None:
+            if not arrancado:
+                try:
+                    await panel.delete()
+                except TelegramError:
+                    pass
+            elif cancelado:
+                await _lote_editar(
+                    panel,
+                    _lote_texto(
+                        cabeza, vistos, total, "⛔️ Detenida. Lo enviado, enviado."
+                    ),
+                )
+            elif fallos:
+                resumen = [
+                    f"• {who[:60]} — {why[:120]}" for who, why in fallos[:LOTE_FALLOS]
+                ]
+                if len(fallos) > LOTE_FALLOS:
+                    resumen.append(f"… y {len(fallos) - LOTE_FALLOS} más.")
+                await _lote_editar(
+                    panel,
+                    _lote_texto(
+                        f"🏁 {etiqueta}",
+                        total,
+                        total,
+                        f"⚠️ Fallaron {len(fallos)}:\n" + "\n".join(resumen),
+                    ),
+                )
+            else:
+                await _lote_editar(
+                    panel,
+                    _lote_texto(
+                        f"🏁 {etiqueta}",
+                        total,
+                        total,
+                        f"✅ {enviados} de {total} enviado(s).",
+                    ),
+                )
+    if enviados == 0 and fallos:
+        if total == 1:
+            raise CommandError(fallos[0][1])
+        raise CommandError(
+            "No pude bajar ninguno de los archivos:\n"
+            + "\n".join(
+                f"• {who[:60]} — {why[:120]}" for who, why in fallos[:LOTE_FALLOS]
+            )
+        )
+
+
 async def _gdrive_mandar(
     update: Update,
     files: list[dict],
     etiqueta: str,
     limite: int | None = GDRIVE_MAX_FILES,
+    aviso: str = "",
 ) -> None:
-    """Manda los archivos uno por uno y con una pausa, para no saturar el chat."""
-    message = update.effective_message
-    total = len(files) if limite is None else min(len(files), limite)
-    if len(files) > total:
-        await message.reply_text(
-            f"Esa carpeta tiene {len(files)} archivos; te mando los primeros "
-            f"{total}, uno por uno, y los demás quedan en los botones."
-        )
-    async with download_task(update, etiqueta) as job:
-        with tempfile.TemporaryDirectory(prefix="drive-") as folder:
-            for index, item in enumerate(files[:total], 1):
-                _dl_check(job)
-                ruta = (item.get("ruta") or "").strip()
-                sitio = f" · {ruta[:30]}" if ruta else ""
-                job.stage = f"Google Drive · archivo {index}/{total}{sitio}"
-                path = await asyncio.to_thread(_gdrive_bajar, item, folder, job)
-                _dl_check(job)
-                info = {
-                    "title": path.stem[:150],
-                    "ext": path.suffix.lstrip(".").lower(),
-                    "extractor_key": f"Google Drive · {index}/{total}{sitio}",
-                }
-                await _redes_entregar(message, job, {"path": path, "info": info})
-                path.unlink(missing_ok=True)
-                if index < total:
-                    job.stage = f"Google Drive · {index}/{total} · siguiente"
-                    await asyncio.sleep(GDRIVE_PAUSA)
+    """Manda los archivos de Drive uno por uno y con progreso."""
+    await _lote_mandar(
+        update,
+        files,
+        etiqueta,
+        _gdrive_bajar,
+        limite,
+        GDRIVE_PAUSA,
+        aviso=aviso,
+        prefijo="drive-",
+    )
 
 
 async def _gdrive_bajar_todo(update: Update, folder_id: str, nombre: str = "") -> None:
     """«all»: baja todo, carpeta por carpeta y archivo por archivo."""
-    message = update.effective_message
     files = await asyncio.to_thread(_gdrive_arbol, folder_id, nombre)
     if not files:
         raise CommandError("No encontré archivos dentro de esa carpeta.")
@@ -10720,8 +10870,9 @@ async def _gdrive_bajar_todo(update: Update, folder_id: str, nombre: str = "") -
             f"(Me quedo con los primeros {GDRIVE_TODO_MAX}; para el resto "
             "pásame la carpeta concreta.)"
         )
-    await message.reply_text("\n".join(aviso))
-    await _gdrive_mandar(update, files, "Google Drive · todo", limite=None)
+    await _gdrive_mandar(
+        update, files, "Google Drive · todo", limite=None, aviso="\n".join(aviso)
+    )
 
 
 async def _gdrive_descargar(update: Update, link: str, extra: str) -> None:
@@ -11148,41 +11299,25 @@ async def _mediafire_mandar(
     files: list[dict],
     etiqueta: str,
     limite: int | None = MF_MAX_FILES,
+    aviso: str = "",
 ) -> None:
-    """Manda los archivos uno por uno y con una pausa, para no saturar el chat."""
-    message = update.effective_message
-    total = len(files) if limite is None else min(len(files), limite)
-    if len(files) > total:
-        await message.reply_text(
-            f"Esa carpeta tiene {len(files)} archivos; te mando los primeros "
-            f"{total}, uno por uno, y los demás quedan en los botones."
-        )
-    async with download_task(update, etiqueta) as job:
-        with tempfile.TemporaryDirectory(prefix="mediafire-") as folder:
-            for index, item in enumerate(files[:total], 1):
-                _dl_check(job)
-                ruta = (item.get("ruta") or "").strip()
-                sitio = f" · {ruta[:30]}" if ruta else ""
-                job.stage = f"MediaFire · archivo {index}/{total}{sitio}"
-                path = await asyncio.to_thread(_mediafire_bajar, item, folder, job)
-                _dl_check(job)
-                info = {
-                    "title": path.stem[:150],
-                    "ext": path.suffix.lstrip(".").lower(),
-                    "extractor_key": f"MediaFire · {index}/{total}{sitio}",
-                }
-                await _redes_entregar(message, job, {"path": path, "info": info})
-                path.unlink(missing_ok=True)
-                if index < total:
-                    job.stage = f"MediaFire · {index}/{total} · siguiente"
-                    await asyncio.sleep(MF_PAUSA)
+    """Manda los archivos de MediaFire uno por uno y con progreso."""
+    await _lote_mandar(
+        update,
+        files,
+        etiqueta,
+        _mediafire_bajar,
+        limite,
+        MF_PAUSA,
+        aviso=aviso,
+        prefijo="mediafire-",
+    )
 
 
 async def _mediafire_bajar_todo(
     update: Update, folder_key: str, nombre: str = ""
 ) -> None:
     """«all»: baja todo, carpeta por carpeta y archivo por archivo."""
-    message = update.effective_message
     files = await asyncio.to_thread(_mediafire_arbol, folder_key, nombre)
     if not files:
         raise CommandError("No encontré archivos dentro de esa carpeta.")
@@ -11201,8 +11336,9 @@ async def _mediafire_bajar_todo(
             f"(Me quedo con los primeros {MF_TODO_MAX}; para el resto "
             "pásame la carpeta concreta.)"
         )
-    await message.reply_text("\n".join(aviso))
-    await _mediafire_mandar(update, files, "MediaFire · todo", limite=None)
+    await _mediafire_mandar(
+        update, files, "MediaFire · todo", limite=None, aviso="\n".join(aviso)
+    )
 
 
 async def _mediafire_descargar(update: Update, link: str, extra: str) -> None:
