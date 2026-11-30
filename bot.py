@@ -85,7 +85,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.49"
+VERSION = "3.50"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -9128,7 +9128,6 @@ OPLOVERZ_HOST_ORDER = ("FILEDON", "BUZZ", "GD", "AKIRA")
 # Servidores desde los que el bot puede bajar el archivo en vez de solo dar el enlace
 OPLOVERZ_SEND_HOSTS = ("filedon.co", "pixeldrain.com")
 OPLOVERZ_SEND_LIMIT = 45 * 1024 * 1024  # máximo que acepta Telegram por mensaje
-OPLOVERZ_SEND_PARTS = 8  # tope de trozos (8 × 45 MB)
 OPLOVERZ_BUTTONS = 10  # botones de descarga por respuesta
 _OPLOVERZ_CACHE: dict[str, tuple[str, str, float]] = {}
 _OPLOVERZ_SEND: dict[str, dict] = {}
@@ -9531,10 +9530,6 @@ def _oplo_download(direct: str, path: Path, job: DownloadJob, size: int = 0) -> 
                     if not chunk:
                         break
                     total += len(chunk)
-                    if total > OPLOVERZ_SEND_LIMIT * OPLOVERZ_SEND_PARTS:
-                        raise CommandError(
-                            "Ese archivo es demasiado grande para mandarlo por Telegram."
-                        )
                     handle.write(chunk)
                     job.track(total, expected)
     except HTTPError as exc:
@@ -9552,11 +9547,6 @@ async def _oplo_deliver(message, job: DownloadJob, payload: dict) -> None:
     """Baja el archivo elegido y lo manda (en partes si pasa de 45 MB)."""
     job.stage = f"Pidiendo el enlace a {_oplo_host('', payload['url'])}"
     direct, name, size = await asyncio.to_thread(_oplo_direct, payload["url"])
-    if size > OPLOVERZ_SEND_LIMIT * OPLOVERZ_SEND_PARTS:
-        raise CommandError(
-            f"Pesa {_oplo_size(size)}: es demasiado para mandarlo por Telegram. "
-            f"Enlace directo:\n{direct}"
-        )
     job.stage = "Descargando el archivo"
     with tempfile.TemporaryDirectory(prefix="oplo-") as folder:
         path = Path(folder) / "archivo"
@@ -10030,10 +10020,6 @@ def _threads_archivo(url: str, destino: Path, job: DownloadJob) -> Path:
                 if job.cancelled:
                     raise DownloadCancelled("Descarga cancelada ⛔️")
                 done += len(chunk)
-                if done > REDES_LIMITE * REDES_PARTES:
-                    raise CommandError(
-                        "Ese archivo pasa del máximo que puedo mandar por Telegram."
-                    )
                 handle.write(chunk)
                 job.track(done, total)
     return destino
@@ -10123,7 +10109,6 @@ async def _threads_descargar(update: Update, link: str) -> None:
 # trozos de 45 MB si hace falta, igual que hace /oploverz.
 # --------------------------------------------------------------------------
 REDES_LIMITE = 45 * 1024 * 1024  # máximo que acepta Telegram por mensaje
-REDES_PARTES = 8  # 360 MB por descarga
 REDES_ESPERA = 30  # segundos sin respuesta antes de rendirse
 # Opcional: si dejas un cookies.txt junto a bot.py, se usa para las webs que
 # piden sesión (Instagram, X, Vimeo, YouTube…). Sin él todo sigue funcionando.
@@ -10197,11 +10182,8 @@ def _redes_formato() -> str:
     pide un formato ya combinado; con ffmpeg se permite hasta 720p.
     """
     if shutil.which("ffmpeg"):
-        return (
-            "bv*[height<=720][filesize<45M]+ba[filesize<45M]/"
-            "b[height<=720][filesize<45M]/b[filesize<45M]/b[height<=720]/b"
-        )
-    return "b[height<=720][filesize<45M]/b[filesize<45M]/b[height<=720]/b"
+        return "bv*[height<=720]+ba[height<=720]/b[height<=720]/b"
+    return "b[height<=720]/b"
 
 
 def _redes_error(exc: Exception) -> str:
@@ -10317,11 +10299,6 @@ async def _redes_entregar(message, job: DownloadJob, item: dict) -> None:
     size = path.stat().st_size
     if not size:
         raise CommandError("El archivo llegó vacío.")
-    if size > REDES_LIMITE * REDES_PARTES:
-        raise CommandError(
-            f"pesa {_oplo_size(size)} y Telegram no me deja pasar de "
-            f"{_oplo_size(REDES_LIMITE * REDES_PARTES)}."
-        )
     name = _redes_nombre(path, info)
     suffix = Path(name).suffix.lower()
     title = str(info.get("title") or Path(name).stem)
