@@ -85,7 +85,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.45"
+VERSION = "3.46"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -10135,7 +10135,8 @@ REDES_AYUDA = (
     "(archivos), Vimeo, Twitch, SoundCloud, Dailymotion, Rumble, Bilibili, "
     "Pinterest, Threads… y miles de webs más.\n\n"
     "Carpetas de Google Drive: paso el enlace y te enseño lo que hay con "
-    "botones para bajar un archivo concreto o todo, siempre uno por uno.\n\n"
+    "botones para bajar un archivo concreto o todo (◀️ ▶️ para pasar de "
+    "página si hay muchas entradas), siempre uno por uno.\n\n"
     "Atajos: /reddit /discord /x /threads /vimeo /twitch /soundcloud "
     "/dailymotion /rumble /bilibili\n"
     "Ya dentro: /mp3 /mp4 /tiktok /instagram /facebook /terabox /mediafire."
@@ -10361,10 +10362,9 @@ async def _redes_entregar(message, job: DownloadJob, item: dict) -> None:
 # de descarga directa (drive.usercontent.google.com).
 # --------------------------------------------------------------------------
 GDRIVE_MAX_FILES = 10  # archivos que manda de una vez
-GDRIVE_MAX_LIST = 40  # entradas que enseña al listar una carpeta
+GDRIVE_PAGINA = 10  # entradas por página del listado (con ◀️ ▶️)
 GDRIVE_SCAN_FOLDERS = 25  # carpetas que revisa buscando archivos («todo»)
 GDRIVE_SCAN_DEPTH = 4  # niveles que baja en el modo «todo»
-GDRIVE_BOTONES = 10  # botones de archivo/carpeta que caben bajo el listado
 GDRIVE_PAUSA = 2.0  # segundos entre archivo y archivo para no saturar el chat
 GDRIVE_TIMEOUT = 40
 # Cada botón guarda aquí su archivo o carpeta: Telegram no deja meter el
@@ -10545,16 +10545,31 @@ def _gdrive_bajar(item: dict, folder: str, job: DownloadJob) -> Path:
     raise CommandError(problem or "No pude bajar ese archivo de Drive.")
 
 
-def _gdrive_mensaje(nombre: str, entries: list[dict], folder_id: str) -> str:
-    """Listado numerado de una carpeta con la pista para seguir bajando."""
+def _gdrive_paginas(entries: list[dict]) -> int:
+    """Cuántas páginas ocupa el listado de una carpeta."""
+    return max(1, (len(entries) + GDRIVE_PAGINA - 1) // GDRIVE_PAGINA)
+
+
+def _gdrive_mensaje(
+    nombre: str, entries: list[dict], folder_id: str, page: int = 0
+) -> str:
+    """Listado numerado de una página de la carpeta, con la pista para seguir."""
+    total = _gdrive_paginas(entries)
+    page = max(0, min(page, total - 1))
+    window = entries[page * GDRIVE_PAGINA : (page + 1) * GDRIVE_PAGINA]
     folders = sum(1 for item in entries if item["folder"])
     files = len(entries) - folders
-    lines = [f"📁 {nombre[:120]}", f"📂 {folders} carpeta(s) · 📄 {files} archivo(s)", ""]
-    for index, item in enumerate(entries[:GDRIVE_MAX_LIST], 1):
+    lines = [f"📁 {nombre[:120]}", f"📂 {folders} carpeta(s) · 📄 {files} archivo(s)"]
+    if total > 1:
+        lines.append(f"Página {page + 1} de {total}")
+    lines.append("")
+    for offset, item in enumerate(window):
+        index = page * GDRIVE_PAGINA + offset + 1
         icon = "📂" if item["folder"] else "📄"
         lines.append(f"{index}. {icon} {item['name'][:80]}")
-    if len(entries) > GDRIVE_MAX_LIST:
-        lines.append(f"… y {len(entries) - GDRIVE_MAX_LIST} más")
+    if total > 1:
+        lines.append("")
+        lines.append("◀️ ▶️ para pasar de página.")
     lines.append("")
     if files:
         lines.append("👇 Toca abajo el archivo que quieras o «todo» para bajarlos todos.")
@@ -10564,14 +10579,18 @@ def _gdrive_mensaje(nombre: str, entries: list[dict], folder_id: str) -> str:
     return truncate("\n".join(lines), 3800)
 
 
-def _gdrive_botones(entries: list[dict], folder_id: str) -> InlineKeyboardMarkup | None:
-    """Botones para un archivo, para abrir una carpeta o para bajarlo todo."""
+def _gdrive_botones(
+    entries: list[dict], folder_id: str, page: int = 0, nombre: str = ""
+) -> InlineKeyboardMarkup | None:
+    """Botones de una página: archivos, carpetas, «todo» y ◀️ ▶️ si hace falta."""
     if len(_GDRIVE_PEDIDOS) > 800:
         _GDRIVE_PEDIDOS.clear()
+    total = _gdrive_paginas(entries)
+    page = max(0, min(page, total - 1))
+    window = entries[page * GDRIVE_PAGINA : (page + 1) * GDRIVE_PAGINA]
     rows: list[list[InlineKeyboardButton]] = []
-    for index, item in enumerate(entries[:GDRIVE_MAX_LIST], 1):
-        if len(rows) >= GDRIVE_BOTONES:
-            break
+    for offset, item in enumerate(window):
+        index = page * GDRIVE_PAGINA + offset + 1
         token = uuid.uuid4().hex[:8]
         _GDRIVE_PEDIDOS[token] = {
             "kind": "folder" if item["folder"] else "file",
@@ -10592,6 +10611,21 @@ def _gdrive_botones(entries: list[dict], folder_id: str) -> InlineKeyboardMarkup
                 )
             ]
         )
+    if total > 1:
+        nav: list[InlineKeyboardButton] = []
+        for target, etiqueta in ((page - 1, "◀️ Anterior"), (page + 1, "Siguiente ▶️")):
+            if not 0 <= target < total:
+                continue
+            token = uuid.uuid4().hex[:8]
+            _GDRIVE_PEDIDOS[token] = {
+                "kind": "page",
+                "id": folder_id,
+                "name": nombre,
+                "page": target,
+                "entries": entries,
+            }
+            nav.append(InlineKeyboardButton(etiqueta, callback_data=f"gd:{token}"))
+        rows.append(nav)
     return InlineKeyboardMarkup(rows) if rows else None
 
 
@@ -10671,7 +10705,9 @@ async def _gdrive_descargar(update: Update, link: str, extra: str) -> None:
                 raise CommandError(f"«{picked['name']}» está vacía o no es pública.")
             await message.reply_text(
                 _gdrive_mensaje(picked["name"], inside, picked["id"]),
-                reply_markup=_gdrive_botones(inside, picked["id"]),
+                reply_markup=_gdrive_botones(
+                    inside, picked["id"], nombre=picked["name"]
+                ),
             )
             return
         await _gdrive_mandar(
@@ -10686,7 +10722,7 @@ async def _gdrive_descargar(update: Update, link: str, extra: str) -> None:
         return
     await message.reply_text(
         _gdrive_mensaje("Carpeta de Google Drive", entries, ident),
-        reply_markup=_gdrive_botones(entries, ident),
+        reply_markup=_gdrive_botones(entries, ident, nombre="Carpeta de Google Drive"),
     )
 
 
@@ -10706,6 +10742,18 @@ async def on_gdrive_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     message = update.effective_message
     kind = payload["kind"]
     try:
+        if kind == "page":
+            entries = payload.get("entries") or []
+            page = int(payload.get("page") or 0)
+            nombre = payload.get("name") or "Carpeta de Google Drive"
+            await query.answer()
+            text = _gdrive_mensaje(nombre, entries, payload["id"], page=page)
+            markup = _gdrive_botones(entries, payload["id"], page=page, nombre=nombre)
+            try:
+                await query.edit_message_text(text, reply_markup=markup)
+            except TelegramError:
+                await message.reply_text(text, reply_markup=markup)
+            return
         if kind == "folder":
             await query.answer("📂 Abriendo la carpeta…")
             inside = await asyncio.to_thread(_gdrive_listar, payload["id"])
@@ -10717,7 +10765,9 @@ async def on_gdrive_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 return
             await message.reply_text(
                 _gdrive_mensaje(payload["name"], inside, payload["id"]),
-                reply_markup=_gdrive_botones(inside, payload["id"]),
+                reply_markup=_gdrive_botones(
+                    inside, payload["id"], nombre=payload["name"]
+                ),
             )
             return
         await query.answer("⬇️ Preparando la descarga…")
