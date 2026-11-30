@@ -85,7 +85,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.53"
+VERSION = "3.54"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -11736,6 +11736,9 @@ RPG_DUELO_ESPERA = 3 * 60
 RPG_NIVEL_XP = 250  # xp para el nivel 2; sube 120 por nivel
 RPG_EQUIPO = 3  # personajes que cuentan para el poder
 RPG_NIVEL_MAX = 50
+RPG_VENTA_PCT = 0.30  # /vender paga el 30 % del valor de referencia
+RPG_DUP_PCT = 0.20  # reembolso de un personaje repetido (gacha o cofre)
+RPG_COCINA_ESPERA = 10 * 60  # segundos entre recetas
 
 _PERSONAJES_FALLBACK: list[dict] = [
     {"id": "fb-naruto", "nombre": "Naruto Uzumaki", "serie": "Naruto", "genero": "male", "rareza": "legendario", "imagen": ""},
@@ -11821,28 +11824,28 @@ RPG_ITEMS: dict[str, dict] = {
     "cofre_comun": {
         "nombre": "Cofre común",
         "icono": "📦",
-        "precio": 2000,
+        "precio": 800,
         "desc": "un personaje al azar (mínimo común)",
         "garantia": "comun",
     },
     "cofre_raro": {
         "nombre": "Cofre raro",
         "icono": "🛍️",
-        "precio": 10000,
+        "precio": 2200,
         "desc": "un personaje raro o mejor",
         "garantia": "raro",
     },
     "cofre_epico": {
         "nombre": "Cofre épico",
         "icono": "🎁",
-        "precio": 30000,
+        "precio": 5500,
         "desc": "un personaje épico o mejor",
         "garantia": "epico",
     },
     "cofre_mitico": {
         "nombre": "Cofre mítico",
         "icono": "💎",
-        "precio": 80000,
+        "precio": 12000,
         "desc": "un personaje legendario o mítico",
         "garantia": "legendario",
     },
@@ -12016,6 +12019,16 @@ def _rpg_espera(perfil: dict, clave: str, segundos: int) -> int:
 
 def _rpg_marcar(perfil: dict, clave: str) -> None:
     perfil.setdefault("cd", {})[clave] = time.time()
+
+
+def _rpg_precio_venta(entrada: dict) -> int:
+    """Lo que /vender paga por un personaje: bastante menos que su valor de referencia."""
+    datos = RAREZAS.get(str(entrada.get("r"))) or RAREZAS["comun"]
+    nivel = max(1, int(entrada.get("lvl", 1) or 1))
+    return max(
+        1,
+        int(int(datos["valor"]) * RPG_VENTA_PCT * (1 + (nivel - 1) * 0.15)),
+    )
 
 
 def _rpg_poder_personaje(entrada: dict) -> int:
@@ -12353,7 +12366,7 @@ async def cmd_gacha(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "lvl": 1,
         }
         if clave in (perfil.get("chars") or {}):
-            devuelto += max(1, int(datos["valor"]) // 2)
+            devuelto += max(50, int(int(datos["valor"]) * RPG_DUP_PCT))
             repetidos.append(entrada)
         else:
             perfil.setdefault("chars", {})[clave] = entrada
@@ -12447,7 +12460,7 @@ async def cmd_waifu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "",
         f"🎚 Nivel: {nivel}",
         f"💪 Poder: {_rpg_poder_personaje(encontrado):,}",
-        f"💵 Valor de venta: {money(int(datos['valor']) * (1 + (nivel - 1) * 0.15))}",
+        f"💵 Valor de venta: {money(_rpg_precio_venta(encontrado))}",
     ]
     await _rpg_foto(message, encontrado, "\n".join(detalle))
 
@@ -12571,7 +12584,7 @@ async def cmd_usar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif clave.startswith("cofre"):
         garantia = str(datos.get("garantia") or "")
         if not garantia and random.random() < 0.55:
-            premio = random.randint(400, 2200)
+            premio = random.randint(400, 2000)
             perfil["coins"] = int(perfil.get("coins", 0) or 0) + premio
             lineas.append(f"💰 ¡{money(premio)} monedas dentro!")
         else:
@@ -12587,7 +12600,7 @@ async def cmd_usar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             llave = _rpg_clave(nombre)
             if llave in (perfil.get("chars") or {}):
                 datos_extra = RAREZAS.get(caso) or RAREZAS["comun"]
-                premio = max(1, int(datos_extra["valor"]) // 2)
+                premio = max(50, int(int(datos_extra["valor"]) * RPG_DUP_PCT))
                 perfil["coins"] = int(perfil.get("coins", 0) or 0) + premio
                 lineas.append(f"♻️ Salió {nombre} repetido: +{money(premio)} monedas.")
             else:
@@ -12962,9 +12975,7 @@ async def cmd_vender(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 )
                 return
         raise CommandError(f"No tienes a «{texto[:30]}» ni ese objeto. Mira /waifus y /inventario.")
-    datos = RAREZAS.get(str(entrada.get("r"))) or RAREZAS["comun"]
-    nivel = max(1, int(entrada.get("lvl", 1) or 1))
-    precio = int(int(datos["valor"]) * (1 + (nivel - 1) * 0.15))
+    precio = _rpg_precio_venta(entrada)
     (perfil.get("chars") or {}).pop(llave, None)
     perfil["coins"] = int(perfil.get("coins", 0) or 0) + precio
     save_data(force=True)
@@ -13031,22 +13042,22 @@ async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Ideas y listas adaptadas de bots de WhatsApp como OURIN (plugins/rpg).
 # ---------------------------------------------------------------------------
 RPG_RECURSOS: dict[str, dict] = {
-    "madera": {"nombre": "Madera", "icono": "🪵", "precio": 30},
-    "bambu": {"nombre": "Bambú", "icono": "🎋", "precio": 45},
-    "resina": {"nombre": "Resina", "icono": "🧴", "precio": 95},
-    "savia": {"nombre": "Savia", "icono": "🍯", "precio": 160},
-    "piedra": {"nombre": "Piedra", "icono": "🪨", "precio": 20},
-    "carbon": {"nombre": "Carbón", "icono": "⚫", "precio": 60},
-    "hierro": {"nombre": "Hierro", "icono": "⛓️", "precio": 220},
-    "oro": {"nombre": "Oro", "icono": "🥇", "precio": 950},
-    "diamante": {"nombre": "Diamante", "icono": "💠", "precio": 4800},
-    "esmeralda": {"nombre": "Esmeralda", "icono": "💚", "precio": 9000},
+    "madera": {"nombre": "Madera", "icono": "🪵", "precio": 50},
+    "bambu": {"nombre": "Bambú", "icono": "🎋", "precio": 90},
+    "resina": {"nombre": "Resina", "icono": "🧴", "precio": 220},
+    "savia": {"nombre": "Savia", "icono": "🍯", "precio": 450},
+    "piedra": {"nombre": "Piedra", "icono": "🪨", "precio": 10},
+    "carbon": {"nombre": "Carbón", "icono": "⚫", "precio": 25},
+    "hierro": {"nombre": "Hierro", "icono": "⛓️", "precio": 90},
+    "oro": {"nombre": "Oro", "icono": "🥇", "precio": 350},
+    "diamante": {"nombre": "Diamante", "icono": "💠", "precio": 1200},
+    "esmeralda": {"nombre": "Esmeralda", "icono": "💚", "precio": 2600},
     "basura": {"nombre": "Basura", "icono": "🗑️", "precio": 8},
-    "pez": {"nombre": "Pez", "icono": "🐟", "precio": 110},
-    "camaron": {"nombre": "Camarón", "icono": "🦐", "precio": 240},
-    "pulpo": {"nombre": "Pulpo", "icono": "🐙", "precio": 520},
-    "tiburon": {"nombre": "Tiburón", "icono": "🦈", "precio": 2100},
-    "ballena": {"nombre": "Ballena", "icono": "🐳", "precio": 9500},
+    "pez": {"nombre": "Pez", "icono": "🐟", "precio": 40},
+    "camaron": {"nombre": "Camarón", "icono": "🦐", "precio": 90},
+    "pulpo": {"nombre": "Pulpo", "icono": "🐙", "precio": 200},
+    "tiburon": {"nombre": "Tiburón", "icono": "🦈", "precio": 600},
+    "ballena": {"nombre": "Ballena", "icono": "🐳", "precio": 2400},
 }
 
 RPG_PESCA = (
@@ -13078,44 +13089,44 @@ RPG_RECETAS: dict[str, dict] = {
         "icono": "🍲",
         "necesita": {"pez": 2, "hierba": 1},
         "xp": 80,
-        "coins": 150,
+        "coins": 350,
     },
     "carne_asada": {
         "nombre": "Carne asada",
         "icono": "🥩",
         "necesita": {"carne": 2, "carbon": 1},
         "xp": 110,
-        "coins": 220,
+        "coins": 800,
     },
     "tarta": {
         "nombre": "Tarta de manzana",
         "icono": "🥧",
         "necesita": {"manzana": 2, "trigo": 1, "huevo": 1},
         "xp": 130,
-        "coins": 260,
+        "coins": 300,
     },
     "estofado": {
         "nombre": "Estofado del gremio",
         "icono": "🥘",
         "necesita": {"carne": 1, "zanahoria": 1, "papa": 1},
         "xp": 160,
-        "coins": 320,
+        "coins": 450,
     },
 }
 
 RPG_FORJA: dict[str, dict] = {
-    "espada": {"necesita": {"hierro": 3, "carbon": 2}, "nombre": "Espada legendaria"},
+    "espada": {"necesita": {"hierro": 5, "carbon": 3}, "nombre": "Espada legendaria"},
     "armadura": {
-        "necesita": {"hierro": 4, "carbon": 2},
+        "necesita": {"hierro": 6, "carbon": 4},
         "nombre": "Armadura del héroe",
     },
 }
 
 RPG_ALQUIMIA: dict[str, dict] = {
-    "pocion": {"necesita": {"hierba": 2, "resina": 1}, "nombre": "Poción de energía"},
-    "bebida": {"necesita": {"savia": 1, "hierba": 1}, "nombre": "Bebida energética"},
+    "pocion": {"necesita": {"hierba": 1, "bambu": 1}, "nombre": "Poción de energía"},
+    "bebida": {"necesita": {"hierba": 2, "bambu": 1}, "nombre": "Bebida energética"},
     "amuleto": {
-        "necesita": {"esmeralda": 1, "hierba": 3},
+        "necesita": {"hierba": 3, "savia": 1},
         "nombre": "Amuleto de la suerte",
     },
 }
@@ -13127,8 +13138,8 @@ RPG_MASCOTAS: dict[str, dict] = {
     "conejo": {"nombre": "Conejo", "icono": "🐰", "precio": 800, "poder": 15},
     "zorro": {"nombre": "Zorro", "icono": "🦊", "precio": 3500, "poder": 70},
     "lobo": {"nombre": "Lobo", "icono": "🐺", "precio": 6000, "poder": 110},
-    "fenix": {"nombre": "Fénix", "icono": "🔥", "precio": 25000, "poder": 250},
-    "dragon": {"nombre": "Dragón", "icono": "🐉", "precio": 60000, "poder": 450},
+    "fenix": {"nombre": "Fénix", "icono": "🔥", "precio": 15000, "poder": 250},
+    "dragon": {"nombre": "Dragón", "icono": "🐉", "precio": 35000, "poder": 450},
 }
 
 RPG_MISIONES: tuple[tuple[str, str, int, int], ...] = (
@@ -13338,11 +13349,15 @@ async def cmd_cocinar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
     if not clave:
         raise CommandError("No conozco esa receta. Mira /cocinar sin argumentos.")
+    restante = _rpg_espera(perfil, "cocina", RPG_COCINA_ESPERA)
+    if restante:
+        raise CommandError(f"La cocina está ocupada. Vuelve en {_rpg_tiempo(restante)}.")
     receta = RPG_RECETAS[clave]
     faltan = _rpg_faltantes(perfil, receta["necesita"])
     if faltan:
         raise CommandError("Te falta: " + ", ".join(faltan) + ". Pesca, mina o compra.")
     _rpg_consumir(perfil, receta["necesita"])
+    _rpg_marcar(perfil, "cocina")
     perfil["coins"] = int(perfil.get("coins", 0) or 0) + int(receta["coins"])
     subidos = _rpg_sumar_xp(perfil, int(receta["xp"]))
     oficios = perfil.setdefault("oficios", {})
@@ -13620,7 +13635,7 @@ async def cmd_jefe(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     nivel = _rpg_nivel_info(perfil.get("xp", 0))[0]
     lineas = ["👹 JEFE", f"Te enfrentas a {nombre} ({vida} de vida).", f"⚔️ Tu golpe: {danio} de daño."]
     if gane:
-        premio = 600 + vida // 2 + nivel * 20
+        premio = 500 + vida // 2 + nivel * 15
         xp = 80 + vida // 10
         perfil["coins"] = int(perfil.get("coins", 0) or 0) + premio
         subidos = _rpg_sumar_xp(perfil, xp)
@@ -13664,7 +13679,7 @@ async def cmd_arena(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     gane = random.random() < poder / max(1, poder + rival)
     nivel = _rpg_nivel_info(perfil.get("xp", 0))[0]
     if gane:
-        premio = 200 + nivel * 15 + rival // 3
+        premio = 200 + nivel * 15 + min(400, rival // 3)
         perfil["coins"] = int(perfil.get("coins", 0) or 0) + premio
         subidos = _rpg_sumar_xp(perfil, 45)
         texto = f"🏆 Ganaste el combate.\n💰 +{money(premio)} monedas · ⭐ +45 XP"
@@ -13698,12 +13713,12 @@ async def cmd_expedicion(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if random.random() > poder / max(1, poder + enemigo):
             lineas.append(f"Ronda {ronda}: caíste ante un enemigo de {enemigo:,}.")
             break
-        botin = 120 + ronda * 130 + poder // 8
+        botin = 100 + ronda * 110 + min(200, poder // 15)
         ganado += botin
         xp += 25 + ronda * 10
         lineas.append(f"Ronda {ronda}: superada (+{money(botin)} monedas).")
     else:
-        extra = 800
+        extra = 400
         ganado += extra
         lineas.append(f"🏁 ¡Completaste las 4 rondas! Bonus +{money(extra)}.")
     perfil["coins"] = int(perfil.get("coins", 0) or 0) + ganado
@@ -13737,8 +13752,8 @@ async def cmd_tragaperras(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         premio = apuesta * int(multiplicador)
         resultado = f"🎉 ¡Tres {tirada[0]}! x{multiplicador}"
     elif tirada[0] == tirada[1] or tirada[0] == tirada[2] or tirada[1] == tirada[2]:
-        premio = apuesta * 2
-        resultado = "✨ Dos iguales: x2"
+        premio = apuesta
+        resultado = "🔁 Dos iguales: te devolvemos la apuesta"
     else:
         resultado = "😬 Ninguna coincidencia."
     if premio:
@@ -13795,7 +13810,7 @@ async def cmd_robar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     exito = random.random() < 0.42
     lineas = ["🕵️ ROBÓ"]
     if exito:
-        botin = max(50, int(int(otro["coins"]) * random.uniform(0.05, 0.15)))
+        botin = min(2000, max(50, int(int(otro["coins"]) * random.uniform(0.05, 0.15))))
         otro["coins"] = int(otro["coins"]) - botin
         perfil["coins"] = int(perfil.get("coins", 0) or 0) + botin
         _rpg_sumar_xp(perfil, 30)
