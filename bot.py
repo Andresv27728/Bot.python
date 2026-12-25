@@ -91,7 +91,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.54"
+VERSION = "3.55"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
