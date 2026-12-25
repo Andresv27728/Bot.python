@@ -1,3 +1,6 @@
 python-telegram-bot>=21,<23
 Pillow>=10
 yt-dlp>=2025.1
+# Kurigram usa el módulo "pyrogram". No instales pyrogrammod ni telethon.
+py-tgcalls==3.0.1
+kurigram==2.2.28

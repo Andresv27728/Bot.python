@@ -81,6 +81,7 @@ from telegram.ext import (
     filters,
 )
 
+
 SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
@@ -230,6 +231,9 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("instagram", " <enlace>", "descarga foto o vídeo de Instagram"),
     ("facebook", " <enlace>", "descarga un vídeo de Facebook"),
     ("tiktok", " <enlace|búsqueda>", "descarga o busca vídeos de TikTok"),
+    ("ttplay", " <canción o búsqueda>", "reproduce una canción en una llamada de voz del grupo"),
+    ("vincular", " <número>", "vincula tu cuenta de Telegram para /ttplay (solo chat privado)"),
+    ("credenciales", " [cancelar]", "guarda api_id y api_hash para /ttplay (solo chat privado)"),
     ("fbstalk", " <enlace>", "info de un vídeo o perfil de Facebook"),
     (
         "mediafire",
@@ -331,6 +335,9 @@ NATIVE_MENU_SKIP = {
     "dailymotion",
     "rumble",
     "bilibili",
+    "ttplay",
+    "vincular",
+    "credenciales",
     "apistatus",
     "separar",
     "denoise",
@@ -385,16 +392,35 @@ NATIVE_MENU_SKIP = {
 }
 
 # --------------------------------------------------------------------------
+def _token_file_key_lines(raw: str) -> list[str]:
+    """Líneas clave=valor de token.txt (TTPLAY_API_ID, TTPLAY_API_HASH…)."""
+    kept: list[str] = []
+    for line in raw.splitlines():
+        text = line.strip()
+        if text and not text.startswith("#") and "=" in text:
+            kept.append(line)
+    return kept
+
+
 def read_saved_token() -> str | None:
-    """Devuelve el token guardado, o None si no existe o está vacío."""
+    """Devuelve el token guardado, o None si no existe o está vacío.
+
+    token.txt puede guardar además TTPLAY_API_ID y TTPLAY_API_HASH (líneas
+    con «=»); el token es la línea sin «=».
+    """
     try:
-        raw = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        raw = TOKEN_FILE.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     except OSError as exc:
         print(f"No se pudo leer {TOKEN_FILE.name}: {exc}")
         return None
-    return raw or None
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text or text.startswith("#") or "=" in text:
+            continue
+        return text
+    return None
 
 
 def ask_for_token() -> str:
@@ -413,12 +439,23 @@ def ask_for_token() -> str:
 
 
 def save_token(token: str) -> None:
-    """Guarda el token en token.txt con permisos restringidos."""
-    TOKEN_FILE.write_text(token + "\n", encoding="utf-8")
+    """Guarda el token en token.txt sin borrar las credenciales de /ttplay."""
     try:
-        TOKEN_FILE.chmod(0o600)
+        raw = TOKEN_FILE.read_text(encoding="utf-8")
     except OSError:
-        pass
+        raw = ""
+    kept = _token_file_key_lines(raw)
+    try:
+        TOKEN_FILE.write_text(
+            "\n".join([token] + kept) + "\n", encoding="utf-8"
+        )
+        try:
+            TOKEN_FILE.chmod(0o600)
+        except OSError:
+            pass
+    except OSError as exc:
+        print(f"No pude guardar {TOKEN_FILE.name}: {exc}")
+        return
     print(f"Token guardado en {TOKEN_FILE}.")
 
 
@@ -433,12 +470,29 @@ def load_or_ask_token() -> str:
 
 
 def forget_token() -> None:
-    """Borra el token guardado para volver a pedirlo."""
+    """Borra el token guardado; conserva las credenciales de /ttplay."""
     try:
-        TOKEN_FILE.unlink()
+        raw = TOKEN_FILE.read_text(encoding="utf-8")
     except FileNotFoundError:
-        pass
-    print(f"Se eliminó {TOKEN_FILE.name}.")
+        print(f"No había {TOKEN_FILE.name}.")
+        return
+    except OSError as exc:
+        print(f"No se pudo leer {TOKEN_FILE.name}: {exc}")
+        return
+    kept = _token_file_key_lines(raw)
+    try:
+        if kept:
+            TOKEN_FILE.write_text("\n".join(kept) + "\n", encoding="utf-8")
+            try:
+                TOKEN_FILE.chmod(0o600)
+            except OSError:
+                pass
+        else:
+            TOKEN_FILE.unlink()
+    except OSError as exc:
+        print(f"No se pudo actualizar {TOKEN_FILE.name}: {exc}")
+        return
+    print(f"Se eliminó el token de {TOKEN_FILE.name}.")
 
 
 # --------------------------------------------------------------------------
@@ -733,7 +787,8 @@ CATEGORIES: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "🎬",
         "Descargas y redes",
         "Descargas y redes sociales",
-                ("mp3", "mp4", "ytmusic", "yt", "spotify", "spotifydl", "pinterest",
+        (
+            "mp3", "mp4", "ytmusic", "yt", "spotify", "spotifydl", "pinterest",
             "instagram", "facebook", "tiktok", "fbstalk", "mediafire", "terabox",
             "oploverz", "tourl", "captura", "descargar", "reddit", "discord",
             "x", "threads", "vimeo", "twitch", "soundcloud", "dailymotion",
@@ -762,7 +817,16 @@ CATEGORIES: list[tuple[str, str, str, str, tuple[str, ...]]] = [
             "producto", "qr", "acortar", "wayback", "color",
         ),
     ),
-    ("musica", "🎵", "Música", "Música y audio", ("musica", "letra", "radio", "tts")),
+    (
+        "musica",
+        "🎵",
+        "Música",
+        "Música y audio",
+        (
+            "musica", "letra", "radio", "tts", "separar", "denoise",
+            "ttplay", "vincular", "credenciales",
+        ),
+    ),
     (
         "imagenes",
         "🎨",
@@ -6275,6 +6339,279 @@ async def cmd_tiktok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
 
 
+_TTPLAY_MANAGER = None
+_VINCULAR_MANAGER = None
+_CREDENCIALES_MANAGER = None
+
+
+async def _ttplay_fetch_audio(audio_url: str) -> bytes | None:
+    """Descarga el audio con el descargador que ya usa el bot."""
+    return await asyncio.to_thread(_download_media, audio_url)
+
+
+async def _ttplay_resolve(query: str) -> dict:
+    """Misma ruta de audio que /mp3: youtube_link y YOSOYYO en formato mp3."""
+    link = await youtube_link(query)
+    video_id = youtube_video_id(link) or youtube_video_id(query)
+    info = await yoyo_json("/api/youtube/v2", {"url": link, "format": "mp3"})
+    if not isinstance(info, dict):
+                    raise TTPlayError(
+            "La API no devolvió información de ese audio."
+        )
+    candidates = youtube_candidates(info, "audio")
+    if not candidates:
+        raise TTPlayError(
+            "No hay enlaces de audio para esa canción. Prueba con otra."
+        )
+    audio_url = str(candidates[0].get("download") or "").strip()
+    if not audio_url:
+        raise TTPlayError("La API no devolvió un enlace de audio.")
+
+    details: dict = {}
+    if video_id:
+        try:
+            details = await youtube_details(video_id)
+        except CommandError:
+            details = {}
+    full_title = str(details.get("title") or info.get("title") or query)
+    artist, title = split_song_title(full_title)
+    return {
+        "title": title or query,
+        "artist": artist,
+        "audio_url": audio_url,
+        "source": "YouTube",
+        "page_url": link,
+    }
+
+
+def _ttplay_manager(context: ContextTypes.DEFAULT_TYPE, config):
+    """Crea una sola vez el gestor de llamadas (backend MTProto incluido)."""
+    global _TTPLAY_MANAGER
+    if _TTPLAY_MANAGER is None:
+        backend = MTProtoBackend(config, bot=context.bot)
+
+        async def notify(chat_id: int, text: str) -> None:
+            try:
+                await context.bot.send_message(chat_id, text)
+            except TelegramError:
+                pass
+
+        manager = CallPlaybackManager(
+            backend, _ttplay_fetch_audio, notify=notify
+        )
+        backend.on_stream_ended = manager.handle_stream_ended
+        _TTPLAY_MANAGER = manager
+    return _TTPLAY_MANAGER
+
+
+async def cmd_ttplay(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Reproduce una canción en una llamada de voz del grupo (solo audio)."""
+    chat = update.effective_chat
+    message = update.effective_message
+    config = load_config(credentials_file=TOKEN_FILE)
+    try:
+        authorize_request(str(getattr(chat, "type", "") or ""))
+    except TTPlayError as exc:
+        raise CommandError(str(exc))
+    query = require_args(
+        context,
+        "/ttplay <canción o búsqueda>   ej. /ttplay bad bunny - mónaco",
+    )
+    blockers = runtime_blockers(config)
+    if blockers:
+        raise CommandError(
+            "Bloqueo para /ttplay:\n" + "\n".join("• " + item for item in blockers)
+        )
+    try:
+        track = await resolve_track(query, resolve_fn=_ttplay_resolve)
+    except TTPlayError as exc:
+        raise CommandError(str(exc))
+    manager = _ttplay_manager(context, config)
+    chat_id = int(chat.id)
+
+    async def announce() -> None:
+        # Se anuncia antes de iniciar la llamada, solo si hay que crear una.
+        try:
+            await message.reply_text(
+                "📢 Atención: se iniciará una llamada de voz en este grupo. "
+                "Solo se transmitirá audio y la cámara estará apagada."
+            )
+        except TelegramError:
+            pass
+
+    try:
+        result = await manager.enqueue(chat_id, track, announce=announce)
+    except TTPlayError as exc:
+        raise CommandError(str(exc))
+    if result.position <= 1:
+        reply = f"▶️ Reproduciendo en la llamada: {track.display()}"
+    else:
+        reply = f"➕ En cola (posición {result.position}): {track.display()}"
+    await message.reply_text(reply)
+
+
+def _vincular_manager(context: ContextTypes.DEFAULT_TYPE):
+    """Crea una sola vez el gestor de /vincular (un intento a la vez)."""
+    global _VINCULAR_MANAGER
+    if _VINCULAR_MANAGER is None:
+        config = load_config(credentials_file=TOKEN_FILE)
+
+        async def notify_timeout(chat_id: int, text: str) -> None:
+            try:
+                await context.bot.send_message(chat_id, text)
+            except TelegramError:
+                pass
+
+        _VINCULAR_MANAGER = LinkManager(
+            config, on_timeout=notify_timeout
+        )
+    return _VINCULAR_MANAGER
+
+
+async def cmd_vincular(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Vincula la cuenta MTProto con /vincular, solo en chat privado."""
+    chat = update.effective_chat
+    user = update.effective_user
+    message = update.effective_message
+    if str(getattr(chat, "type", "") or "").lower() != "private":
+        raise CommandError(
+            "Por seguridad, /vincular solo funciona en el chat privado con el "
+            "bot. Abre el chat privado y envía /vincular <número>."
+        )
+    args = " ".join(context.args).strip() if context.args else ""
+    manager = _vincular_manager(context)
+    try:
+        if args.lower() in ("cancelar", "cancel"):
+            reply = await manager.cancel(int(user.id), int(chat.id))
+        else:
+            reply = await manager.start(int(user.id), int(chat.id), args)
+    except TTPlayError as exc:
+        raise CommandError(str(exc))
+    await message.reply_text(reply)
+
+
+async def on_vincular_message(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Recibe el código o la contraseña 2FA y borra el mensaje al instante."""
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if message is None or chat is None or user is None:
+        return
+    manager = _VINCULAR_MANAGER
+    if manager is None or not manager.has_pending(int(user.id), int(chat.id)):
+        return
+    # Si esto falla, nunca se registra ni se repite el texto del mensaje.
+    try:
+        await context.bot.delete_message(int(chat.id), int(message.message_id))
+    except TelegramError:
+        pass
+    try:
+        reply = await manager.handle_message(
+            int(user.id), int(chat.id), message.text or ""
+        )
+    except Exception:
+        reply = (
+            "⚠️ No pude completar la vinculación. "
+            "Inicia otra vez con /vincular <número>."
+        )
+    if reply:
+        try:
+            await context.bot.send_message(int(chat.id), reply)
+        except TelegramError:
+            pass
+
+
+def _credenciales_manager(context: ContextTypes.DEFAULT_TYPE):
+    """Crea una sola vez el gestor de /credenciales (un intento a la vez)."""
+    global _CREDENCIALES_MANAGER
+    if _CREDENCIALES_MANAGER is None:
+        async def notify_timeout(chat_id: int, text: str) -> None:
+            try:
+                await context.bot.send_message(chat_id, text)
+            except TelegramError:
+                pass
+
+        _CREDENCIALES_MANAGER = CredentialsManager(
+            TOKEN_FILE, on_timeout=notify_timeout
+        )
+    return _CREDENCIALES_MANAGER
+
+
+def _refresh_ttplay_config() -> None:
+    """Recarga api_id/api_hash tras /credenciales para los gestores ya creados."""
+    config = load_config(credentials_file=TOKEN_FILE)
+    if _VINCULAR_MANAGER is not None:
+        _VINCULAR_MANAGER.config = config
+    backend = getattr(_TTPLAY_MANAGER, "backend", None)
+    if backend is not None:
+        backend.config = config
+
+
+
+async def cmd_credenciales(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Guarda api_id y api_hash para /ttplay, solo en chat privado."""
+    chat = update.effective_chat
+    user = update.effective_user
+    message = update.effective_message
+    if str(getattr(chat, "type", "") or "").lower() != "private":
+        raise CommandError(
+            "Por seguridad, /credenciales solo funciona en el chat privado con "
+            "el bot. Abre el chat privado y envía /credenciales."
+        )
+    args = " ".join(context.args).strip() if context.args else ""
+    manager = _credenciales_manager(context)
+    try:
+        if args.lower() in ("cancelar", "cancel"):
+            reply = await manager.cancel(int(user.id), int(chat.id))
+        else:
+            reply = await manager.start(int(user.id), int(chat.id))
+    except TTPlayError as exc:
+        raise CommandError(str(exc))
+    await message.reply_text(reply)
+
+
+async def on_credenciales_message(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Recibe api_id y api_hash, borra el mensaje al instante y no lo repite."""
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if message is None or chat is None or user is None:
+        return
+    manager = _CREDENCIALES_MANAGER
+    if manager is None or not manager.has_pending(int(user.id), int(chat.id)):
+        return
+    # Si hay un /vincular pendiente, ese flujo ya tomó el mensaje.
+    vincular = _VINCULAR_MANAGER
+    if vincular is not None and vincular.has_pending(int(user.id), int(chat.id)):
+        return
+    # Si esto falla, nunca se registra ni se repite el texto del mensaje.
+    try:
+        await context.bot.delete_message(int(chat.id), int(message.message_id))
+    except TelegramError:
+        pass
+    try:
+        reply = await manager.handle_message(
+            int(user.id), int(chat.id), message.text or ""
+        )
+    except Exception:
+        reply = (
+            "⚠️ No pude guardar las credenciales. "
+            "Inicia otra vez con /credenciales."
+        )
+    if reply:
+        try:
+            await context.bot.send_message(int(chat.id), reply)
+        except TelegramError:
+            pass
+    _refresh_ttplay_config()
+
+
 async def cmd_fbstalk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     link = require_args(context, "/fbstalk <enlace de vídeo o perfil>")
     result = await yoyo_json("/api/fbstalk", {"url": link})
@@ -8139,6 +8476,29 @@ async def on_startup(application: Application) -> None:
     await register_commands(application)
     application.create_task(auto_update_loop())
     application.create_task(maintenance_loop(application))
+
+
+async def on_shutdown(application: Application) -> None:
+    """Cierra /ttplay, /vincular y /credenciales (y sus medios) al apagar."""
+    global _TTPLAY_MANAGER, _VINCULAR_MANAGER, _CREDENCIALES_MANAGER
+    manager, _TTPLAY_MANAGER = _TTPLAY_MANAGER, None
+    linker, _VINCULAR_MANAGER = _VINCULAR_MANAGER, None
+    credentials, _CREDENCIALES_MANAGER = _CREDENCIALES_MANAGER, None
+    if manager is not None:
+        try:
+            await manager.shutdown()
+        except Exception as exc:
+            print(f"No pude limpiar /ttplay al apagar: {exc}")
+    if linker is not None:
+        try:
+            await linker.close()
+        except Exception as exc:
+            print(f"No pude limpiar /vincular al apagar: {exc}")
+    if credentials is not None:
+        try:
+            await credentials.close()
+        except Exception as exc:
+            print(f"No pude limpiar /credenciales al apagar: {exc}")
 
 
 async def register_commands(application: Application) -> None:
@@ -14119,6 +14479,9 @@ HANDLERS = {
     "instagram": cmd_instagram,
     "facebook": cmd_facebook,
     "tiktok": cmd_tiktok,
+    "ttplay": cmd_ttplay,
+    "vincular": cmd_vincular,
+    "credenciales": cmd_credenciales,
     "fbstalk": cmd_fbstalk,
     "mediafire": cmd_mediafire,
     "terabox": cmd_terabox,
@@ -14254,6 +14617,22 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(on_gdrive_callback, pattern=r"^gd:"))
     application.add_handler(CallbackQueryHandler(on_mediafire_callback, pattern=r"^mf:"))
     application.add_handler(InlineQueryHandler(on_inline))
+    # En privado, el texto sin comando puede ser el código o la contraseña 2FA.
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
+            on_vincular_message,
+        ),
+        group=1,
+    )
+    # En privado también llegan el api_id y el api_hash de /credenciales.
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
+            on_credenciales_message,
+        ),
+        group=2,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -14272,7 +14651,13 @@ def main() -> None:
     if check_and_update():
         restart_with_new_version()
 
-    application = Application.builder().token(token).post_init(on_startup).build()
+    application = (
+        Application.builder()
+        .token(token)
+        .post_init(on_startup)
+        .post_shutdown(on_shutdown)
+        .build()
+    )
     register_handlers(application)
     application.add_error_handler(on_error)
 
