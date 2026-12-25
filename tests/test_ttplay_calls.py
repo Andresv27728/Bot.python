@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import bot
 import pyrogram
-import ttplay_calls as tc
+import bot as tc
 
 
 def member(status: str, **kwargs):
