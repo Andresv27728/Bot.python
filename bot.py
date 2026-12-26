@@ -91,7 +91,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.55"
+VERSION = "3.56"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -237,7 +237,7 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("facebook", " <enlace>", "descarga un vídeo de Facebook"),
     ("tiktok", " <enlace|búsqueda>", "descarga o busca vídeos de TikTok"),
     ("ttplay", " <canción o búsqueda>", "reproduce una canción en una llamada de voz del grupo"),
-    ("vincular", " <número>", "vincula tu cuenta de Telegram para /ttplay (solo chat privado)"),
+    ("vincular", " <número>", "vincula tu cuenta de Telegram para /ttplay (solo chat privado; el código se escribe en la consola del servidor)"),
     ("credenciales", " [cancelar]", "guarda api_id y api_hash para /ttplay (solo chat privado)"),
     ("fbstalk", " <enlace>", "info de un vídeo o perfil de Facebook"),
     (
@@ -7341,13 +7341,17 @@ class _LinkAttempt:
     client: Any
     phone_code_hash: str = ""
     timer: asyncio.Task | None = None
+    console_task: asyncio.Task | None = None
 
 
 class LinkManager:
     """Vincula la cuenta MTProto con /vincular, solo por chat privado.
 
-    Hay un solo intento activo a la vez. El código y la contraseña de dos
-    pasos nunca se guardan, imprimen ni repiten: solo pasan a Kurigram.
+    Hay un solo intento activo a la vez. El código de confirmación y la
+    contraseña de dos pasos se escriben solo en la consola del servidor
+    donde corre el bot (nunca por el chat de Telegram: Telegram lo detecta
+    y puede bloquear la cuenta). Nunca se guardan, imprimen ni repiten:
+    solo pasan a Kurigram.
     """
 
     def __init__(
@@ -7358,17 +7362,48 @@ class LinkManager:
         timeout: float = LINK_ATTEMPT_TIMEOUT_SECONDS,
         clock=None,
         on_timeout=None,
+        console_input=None,
+        console_print=None,
     ):
         self.config = config
         self._client_factory = client_factory
         self._timeout = float(timeout)
         self._clock = clock or time.monotonic
         self._on_timeout = on_timeout
+        # Lectura/escritura de la consola del servidor. Por defecto stdin/
+        # stdout del proceso; en pruebas se inyectan dobles sin tocar la
+        # consola real. El código NUNCA se pide ni se acepta por el chat.
+        self._console_input = console_input or input
+        self._console_print = console_print or print
         self._lock = asyncio.Lock()
         self._attempt: _LinkAttempt | None = None
 
     def _now(self) -> float:
         return float(self._clock())
+
+    def _console_prompt(self, attempt: _LinkAttempt) -> str:
+        if attempt.stage == "password":
+            return (
+                "[vincular] Escribe la contrasena de dos pasos en esta "
+                "consola y pulsa Enter (no la pongas en el chat): "
+            )
+        return (
+            "[vincular] Escribe el codigo de confirmacion de Telegram "
+            "en esta consola y pulsa Enter (no lo pongas en el chat): "
+        )
+
+    def _print_console_help(self, attempt: _LinkAttempt) -> None:
+        try:
+            self._console_print(
+                f"[vincular] Codigo enviado al numero {attempt.phone}. "
+                "Escribelo SOLO en esta consola del servidor, no en el "
+                "chat de Telegram (Telegram lo detecta y puede bloquear "
+                f"la cuenta). El intento caduca en {self._expiry_text()}; "
+                "para cancelar, envia /vincular cancelar en el chat.",
+                flush=True,
+            )
+        except Exception:
+            pass
 
     def _expiry_text(self) -> str:
         minutes = max(1, int(round(self._timeout / 60.0)))
@@ -7418,6 +7453,14 @@ class LinkManager:
         attempt.timer = None
         if timer is not None and not timer.done() and timer is not asyncio.current_task():
             timer.cancel()
+        console_task = attempt.console_task
+        attempt.console_task = None
+        if (
+            console_task is not None
+            and not console_task.done()
+            and console_task is not asyncio.current_task()
+        ):
+            console_task.cancel()
         client, attempt.client = attempt.client, None
         await self._disconnect(client)
         restrict_session_permissions(self.config.session_file)
@@ -7468,6 +7511,94 @@ class LinkManager:
                 )
             except Exception:
                 pass
+
+    async def _notify_chat(self, attempt: _LinkAttempt, text: str) -> None:
+        callback = self._on_timeout
+        if callback is None:
+            return
+        try:
+            await callback(attempt.chat_id, text)
+        except Exception:
+            pass
+
+    async def _read_console_secret(self, attempt: _LinkAttempt) -> str:
+        prompt = self._console_prompt(attempt)
+        try:
+            value = await asyncio.to_thread(self._console_input, prompt)
+        except EOFError:
+            return ""
+        except Exception:
+            return ""
+        return str(value or "")
+
+    async def _console_loop(self, attempt: _LinkAttempt) -> None:
+        """Espera el código/2FA solo en la consola y completa el login."""
+        try:
+            secret = await self._read_console_secret(attempt)
+        except asyncio.CancelledError:
+            return
+        async with self._lock:
+            if self._attempt is not attempt or attempt.client is None:
+                return
+            if self._now() >= attempt.expires_at:
+                await self._finish(attempt)
+                await self._notify_chat(
+                    attempt,
+                    "⌛ El intento caducó. Inicia otra vez con /vincular <número>.",
+                )
+                return
+            if not secret.strip():
+                await self._finish(attempt)
+                await self._notify_chat(
+                    attempt,
+                    "No llegó ningún código por la consola. "
+                    "Inicia otra vez con /vincular <número>.",
+                )
+                return
+            if attempt.stage == "code":
+                code = re.sub(r"\s+", "", secret)
+                if not re.fullmatch(r"\d{4,10}", code):
+                    await self._finish(attempt)
+                    await self._notify_chat(
+                        attempt,
+                        "El código de la consola debe ser solo números. "
+                        "Inicia otra vez con /vincular <número>.",
+                    )
+                    return
+                try:
+                    await attempt.client.sign_in(
+                        attempt.phone, attempt.phone_code_hash, code
+                    )
+                except Exception as exc:
+                    if exc.__class__.__name__ == "SessionPasswordNeeded":
+                        attempt.stage = "password"
+                        self._print_console_help(attempt)
+                        asyncio.create_task(self._console_loop(attempt))
+                        await self._notify_chat(
+                            attempt,
+                            "🔐 Esta cuenta tiene contraseña de dos pasos. "
+                            "Escríbela solo en la consola del servidor "
+                            "(no la pongas en este chat). "
+                            f"El intento caduca en {self._expiry_text()}. "
+                            "Para cancelar: /vincular cancelar",
+                        )
+                        return
+                    await self._finish(attempt)
+                    await self._notify_chat(
+                        attempt, _auth_error_message(exc, stage="code")
+                    )
+                    return
+            else:
+                try:
+                    await attempt.client.check_password(secret)
+                except Exception as exc:
+                    await self._finish(attempt)
+                    await self._notify_chat(
+                        attempt, _auth_error_message(exc, stage="password")
+                    )
+                    return
+            reply = await self._complete(attempt)
+            await self._notify_chat(attempt, reply)
 
     async def start(self, user_id: int, chat_id: int, phone: str) -> str:
         """Pide el código a Kurigram y abre un intento nuevo."""
@@ -7524,9 +7655,16 @@ class LinkManager:
             )
             self._attempt = attempt
             self._schedule_expiry(attempt)
+            self._print_console_help(attempt)
+            attempt.console_task = asyncio.create_task(
+                self._console_loop(attempt)
+            )
             return (
                 f"📲 Envié un código de Telegram al número {clean}. "
-                "Pégame aquí el código que te llegó; lo borraré en cuanto lo reciba. "
+                "Escribe ese código SOLO en la consola del servidor donde "
+                "corre el bot (verás el prompt [vincular] en la consola), "
+                "no lo pongas en este chat: Telegram lo detecta y puede "
+                "bloquear la cuenta. "
                 f"El intento caduca en {self._expiry_text()}. "
                 "Para cancelar: /vincular cancelar"
             )
@@ -7559,7 +7697,14 @@ class LinkManager:
     async def handle_message(
         self, user_id: int, chat_id: int, text: str
     ) -> str | None:
-        """Procesa el código o la contraseña 2FA sin repetir el secreto."""
+        """Rechaza cualquier secreto enviado por el chat, sin procesarlo.
+
+        El código y la contraseña 2FA solo se aceptan en la consola del
+        servidor (ver _console_loop). Si algo llega por el chat durante el
+        intento, no se pasa a Kurigram, no se guarda ni se repite; solo se
+        avisa de que se escriba en la consola. El intento sigue vivo hasta
+        que caduque, se cancele o llegue el valor por consola.
+        """
         async with self._lock:
             attempt = self._attempt
             if (
@@ -7572,39 +7717,19 @@ class LinkManager:
             if self._now() >= attempt.expires_at:
                 await self._finish(attempt)
                 return "⌛ El intento caducó. Inicia otra vez con /vincular <número>."
-            secret = str(text or "")
-            if not secret.strip():
-                return "Envía el código que te llegó por Telegram."
-            if attempt.stage == "code":
-                code = re.sub(r"\s+", "", secret)
-                if not re.fullmatch(r"\d{4,10}", code):
-                    return (
-                        "El código debe ser solo números. Pégamelo otra vez "
-                        "o envía /vincular cancelar."
-                    )
-                try:
-                    await attempt.client.sign_in(
-                        attempt.phone, attempt.phone_code_hash, code
-                    )
-                except Exception as exc:
-                    if exc.__class__.__name__ == "SessionPasswordNeeded":
-                        # El mismo intento sigue con el plazo original de 5 min.
-                        attempt.stage = "password"
-                        return (
-                            "🔐 Esta cuenta tiene contraseña de dos pasos. "
-                            "Pégame la contraseña en este chat; la borraré en cuanto la reciba. "
-                            f"El intento caduca en {self._expiry_text()}. "
-                            "Para cancelar: /vincular cancelar"
-                        )
-                    await self._finish(attempt)
-                    return _auth_error_message(exc, stage="code")
-            else:
-                try:
-                    await attempt.client.check_password(secret)
-                except Exception as exc:
-                    await self._finish(attempt)
-                    return _auth_error_message(exc, stage="password")
-            return await self._complete(attempt)
+            stage_word = (
+                "la contraseña de dos pasos"
+                if attempt.stage == "password"
+                else "el código"
+            )
+            return (
+                f"No pongas {stage_word} en este chat: Telegram lo detecta "
+                "y puede bloquear la cuenta. Lo borré sin procesarlo. "
+                "Escríbelo SOLO en la consola del servidor donde corre el "
+                "bot (prompt [vincular] en la consola). "
+                f"El intento caduca en {self._expiry_text()}. "
+                "Para cancelar: /vincular cancelar"
+            )
 
     async def cancel(self, user_id: int, chat_id: int) -> str:
         async with self._lock:
@@ -8179,7 +8304,13 @@ async def cmd_vincular(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def on_vincular_message(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Recibe el código o la contraseña 2FA y borra el mensaje al instante."""
+    """Borra cualquier secreto que llegue por el chat, sin procesarlo.
+
+    El código y la contraseña 2FA solo se aceptan en la consola del
+    servidor. Si el usuario los manda por error en este chat, el mensaje se
+    borra al instante, nunca se entrega al gestor ni a Kurigram, nunca se
+    registra ni se repite, y se responde que lo escriba en la consola.
+    """
     message = update.effective_message
     chat = update.effective_chat
     user = update.effective_user
@@ -8195,12 +8326,15 @@ async def on_vincular_message(
         pass
     try:
         reply = await manager.handle_message(
-            int(user.id), int(chat.id), message.text or ""
+            int(user.id), int(chat.id), ""
         )
     except Exception:
         reply = (
-            "⚠️ No pude completar la vinculación. "
-            "Inicia otra vez con /vincular <número>."
+            "No pongas el código ni la contraseña en este chat: "
+            "Telegram lo detecta y puede bloquear la cuenta. "
+            "Escríbelo SOLO en la consola del servidor donde corre el "
+            "bot (prompt [vincular] en la consola). "
+            "Para cancelar: /vincular cancelar"
         )
     if reply:
         try:
