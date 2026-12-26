@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import queue
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,6 +35,46 @@ async def wait_until(predicate, timeout: float = 2.0) -> None:
         if asyncio.get_running_loop().time() > limit:
             raise AssertionError("La condición no se cumplió a tiempo")
         await asyncio.sleep(0.002)
+
+
+class FakeConsole:
+    """Consola simulada: entrega valores escritos y registra prompts.
+
+    Nunca toca la consola real del proceso de pruebas.
+    """
+
+    def __init__(self, values=None, *, eof_when_empty: bool = False):
+        self._queue: queue.Queue = queue.Queue()
+        for value in values or []:
+            self._queue.put(value)
+        self._eof_when_empty = eof_when_empty
+        self._closed = False
+        self.prompts: list[str] = []
+        self.printed: list[str] = []
+
+    def input(self, prompt=""):
+        self.prompts.append(str(prompt))
+        while True:
+            if self._closed:
+                raise EOFError
+            try:
+                return self._queue.get(timeout=0.05)
+            except queue.Empty:
+                if self._eof_when_empty:
+                    raise EOFError
+
+    def close(self):
+        self._closed = True
+
+    def print(self, *args, **kwargs):
+        self.printed.append(" ".join(str(a) for a in args))
+
+    def push(self, value):
+        self._queue.put(value)
+
+    @property
+    def printed_text(self):
+        return "\n".join(self.printed)
 
 
 class FakeBot:
@@ -1224,21 +1265,67 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def make_link(self, factory, **kwargs):
+        if not hasattr(self, "_consoles"):
+            self._consoles = []
+        for key in ("console_input", "console_print"):
+            bound = kwargs.get(key)
+            if bound is not None and getattr(bound, "__self__", None) is not None:
+                owner = bound.__self__
+                if isinstance(owner, FakeConsole) and owner not in self._consoles:
+                    self._consoles.append(owner)
+        if "console_input" not in kwargs:
+            default_console = FakeConsole()
+            self._consoles.append(default_console)
+            kwargs["console_input"] = default_console.input
+            kwargs.setdefault("console_print", default_console.print)
+        notifications = kwargs.pop("_notifications", None)
+        if notifications is not None and "on_timeout" not in kwargs:
+            async def _notify(chat_id, text):
+                notifications.append((chat_id, text))
+
+            kwargs["on_timeout"] = _notify
         manager = tc.LinkManager(
             self.config, client_factory=factory, **kwargs
         )
         self.addAsyncCleanup(manager.close)
+        self.addCleanup(self._close_consoles)
         return manager
+
+    def _close_consoles(self):
+        for console in getattr(self, "_consoles", []):
+            console.close()
 
     async def test_link_flow_without_2fa_confirms_and_cleans_state(self):
         client = FakeLoginClient()
-        manager = self.make_link(lambda: client)
+        console = FakeConsole()
+        notifications: list = []
+        manager = self.make_link(
+            lambda: client,
+            console_input=console.input,
+            console_print=console.print,
+            _notifications=notifications,
+        )
         msg = await manager.start(10, 20, "+34 600 111 222")
         self.assertIn("código", msg.lower())
+        self.assertIn("consola", msg.lower())
+        self.assertNotIn("pégame", msg.lower())
+        self.assertNotIn("123456", msg)
         self.assertNotIn("hash-secreto", msg)
         self.assertEqual(client.sent_phones, ["+34600111222"])
         self.assertTrue(manager.has_pending(10, 20))
-        reply = await manager.handle_message(10, 20, "123 456")
+        await wait_until(lambda: len(console.prompts) >= 1)
+        self.assertIn("[vincular]", console.prompts[0])
+        self.assertIn("consola", console.prompts[0].lower())
+        self.assertIn("[vincular]", console.printed_text)
+        # Un secreto por el chat se rechaza sin procesarlo.
+        rejected = await manager.handle_message(10, 20, "123 456")
+        self.assertIn("consola", rejected.lower())
+        self.assertNotIn("123 456", rejected)
+        self.assertNotIn("123456", rejected)
+        self.assertEqual(client.sign_in_calls, [])
+        self.assertTrue(manager.has_pending(10, 20))
+        console.push("123 456")
+        await wait_until(lambda: manager._attempt is None)
         self.assertEqual(
             client.sign_in_calls,
             [
@@ -1249,12 +1336,17 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                 }
             ],
         )
+        await wait_until(lambda: bool(notifications))
+        note_chat, reply = notifications[-1]
+        self.assertEqual(note_chat, 20)
         self.assertIn("Cuenta vinculada", reply)
         self.assertIn("Ana", reply)
         self.assertIn("555", reply)
         self.assertNotIn("123456", reply)
         self.assertNotIn("123 456", reply)
         self.assertNotIn("cadena-sesion-secreta", reply)
+        self.assertNotIn("123456", console.printed_text)
+        self.assertNotIn("123456", " ".join(console.prompts))
         self.assertIsNone(manager._attempt)
         self.assertFalse(manager.has_pending(10, 20))
         self.assertEqual(client.disconnected, 1)
@@ -1269,23 +1361,60 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         first = FakeLoginClient(needs_2fa=True)
         second = FakeLoginClient(needs_2fa=True)
         clients = [first, second]
-        manager = self.make_link(lambda: clients.pop(0))
+        console = FakeConsole()
+        notifications: list = []
+        manager = self.make_link(
+            lambda: clients.pop(0),
+            console_input=console.input,
+            console_print=console.print,
+            _notifications=notifications,
+        )
         await manager.start(10, 20, "+34600111222")
-        ask = await manager.handle_message(10, 20, "123456")
-        self.assertIn("contraseña de dos pasos", ask)
-        self.assertNotIn("123456", ask)
-        self.assertEqual(manager._attempt.stage, "password")
+        await wait_until(lambda: len(console.prompts) >= 1)
+        console.push("123456")
+        await wait_until(
+            lambda: manager._attempt is not None
+            and manager._attempt.stage == "password"
+        )
         self.assertEqual(first.sign_in_calls[0]["phone_code"], "123456")
-        bad = await manager.handle_message(10, 20, "mala-clave")
+        await wait_until(lambda: len(notifications) >= 1)
+        ask = notifications[-1][1]
+        self.assertIn("contraseña de dos pasos", ask)
+        self.assertIn("consola", ask.lower())
+        self.assertNotIn("123456", ask)
+        # La contraseña por el chat se rechaza sin procesarla.
+        rejected = await manager.handle_message(10, 20, "s3cr3tPwd")
+        self.assertIn("consola", rejected.lower())
+        self.assertNotIn("s3cr3tPwd", rejected)
+        self.assertEqual(
+            [c for c in first.sign_in_calls if "password" in c], []
+        )
+        self.assertTrue(manager.has_pending(10, 20))
+        await wait_until(lambda: len(console.prompts) >= 2)
+        self.assertIn("contrasena", console.prompts[1].lower())
+        console.push("mala-clave")
+        await wait_until(lambda: manager._attempt is None)
         self.assertEqual(first.sign_in_calls[-1], {"password": "mala-clave"})
+        await wait_until(lambda: len(notifications) >= 2)
+        bad = notifications[-1][1]
         self.assertIn("incorrecta", bad)
         self.assertNotIn("mala-clave", bad)
         self.assertIsNone(manager._attempt)
         # Un intento nuevo completa el login con la contraseña correcta.
+        notifications.clear()
         await manager.start(10, 20, "+34600111222")
-        await manager.handle_message(10, 20, "123456")
-        ok = await manager.handle_message(10, 20, "s3cr3tPwd")
+        await wait_until(lambda: len(console.prompts) >= 3)
+        console.push("123456")
+        await wait_until(
+            lambda: manager._attempt is not None
+            and manager._attempt.stage == "password"
+        )
+        await wait_until(lambda: len(console.prompts) >= 4)
+        console.push("s3cr3tPwd")
+        await wait_until(lambda: manager._attempt is None)
         self.assertEqual(second.sign_in_calls[-1], {"password": "s3cr3tPwd"})
+        await wait_until(lambda: len(notifications) >= 2)
+        ok = notifications[-1][1]
         self.assertIn("Cuenta vinculada", ok)
         self.assertNotIn("s3cr3tPwd", ok)
         self.assertIsNone(manager._attempt)
@@ -1296,10 +1425,20 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             ("PhoneCodeExpired", "caducó"),
         ):
             client = FakeLoginClient(code_error=error_type(error_name)())
-
-            manager = self.make_link(lambda c=client: c)
+            console = FakeConsole()
+            notifications: list = []
+            manager = self.make_link(
+                lambda c=client: c,
+                console_input=console.input,
+                console_print=console.print,
+                _notifications=notifications,
+            )
             await manager.start(1, 2, "+34600111222")
-            reply = await manager.handle_message(1, 2, "999999")
+            await wait_until(lambda: len(console.prompts) >= 1)
+            console.push("999999")
+            await wait_until(lambda: manager._attempt is None)
+            await wait_until(lambda: bool(notifications))
+            reply = notifications[-1][1]
             self.assertIn(expected, reply)
             self.assertNotIn("999999", reply)
             self.assertIsNone(manager._attempt)
@@ -1416,14 +1555,41 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_link_fails_cleanly_if_string_session_cannot_be_exported(self):
         client = FakeLoginClient(export_error=RuntimeError("fallo al exportar"))
-        manager = self.make_link(lambda: client)
+        console = FakeConsole()
+        notifications: list = []
+        manager = self.make_link(
+            lambda: client,
+            console_input=console.input,
+            console_print=console.print,
+            _notifications=notifications,
+        )
         await manager.start(1, 2, "+34600111222")
-        reply = await manager.handle_message(1, 2, "123456")
+        await wait_until(lambda: len(console.prompts) >= 1)
+        console.push("123456")
+        await wait_until(lambda: manager._attempt is None)
+        await wait_until(lambda: bool(notifications))
+        reply = notifications[-1][1]
         self.assertIn("no pude guardar", reply.lower())
         self.assertNotIn("123456", reply)
         self.assertIsNone(manager._attempt)
         self.assertEqual(client.disconnected, 1)
         self.assertFalse(self.string_file.exists())
+
+    async def test_console_eof_clears_attempt_and_notifies_chat(self):
+        client = FakeLoginClient()
+        notifications: list = []
+        manager = self.make_link(
+            lambda: client,
+            console_input=FakeConsole(eof_when_empty=True).input,
+            console_print=lambda *a, **k: None,
+            _notifications=notifications,
+        )
+        await manager.start(1, 2, "+34600111222")
+        await wait_until(lambda: manager._attempt is None)
+        await wait_until(lambda: bool(notifications))
+        self.assertIn("consola", notifications[-1][1].lower())
+        self.assertEqual(client.sign_in_calls, [])
+        self.assertEqual(client.disconnected, 1)
 
     async def test_missing_credentials_reports_blocker(self):
         config = tc.TTCallConfig(
@@ -1769,7 +1935,7 @@ class BotWiringTests(unittest.IsolatedAsyncioTestCase):
             await bot.cmd_vincular(private_update, context)
         manager.start.assert_awaited_once_with(1, 1, "+34600111222")
 
-    async def test_on_vincular_message_deletes_secret_before_handling(self):
+    async def test_on_vincular_message_deletes_secret_without_processing_it(self):
         events = []
 
         async def delete_message(chat_id, message_id):
@@ -1780,7 +1946,10 @@ class BotWiringTests(unittest.IsolatedAsyncioTestCase):
 
         def handle(user_id, chat_id, text):
             events.append(("handle", text))
-            return "ok"
+            return (
+                "No pongas el código en este chat. "
+                "Escríbelo SOLO en la consola del servidor."
+            )
 
         manager = SimpleNamespace(
             has_pending=lambda user_id, chat_id: True,
@@ -1803,8 +1972,10 @@ class BotWiringTests(unittest.IsolatedAsyncioTestCase):
         finally:
             bot._VINCULAR_MANAGER = previous
         self.assertEqual(events[0], ("delete", 5, 9))
-        self.assertEqual(events[1], ("handle", "123456"))
+        # El secreto del chat NUNCA se entrega al gestor ni a Kurigram.
+        self.assertEqual(events[1], ("handle", ""))
         self.assertEqual(events[2][0], "send")
+        self.assertIn("consola del servidor", events[2][2].lower())
         self.assertNotIn("123456", events[2][2])
 
     async def test_private_text_without_pending_is_ignored(self):
