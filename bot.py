@@ -91,7 +91,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.57"
+VERSION = "3.59"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -6808,6 +6808,21 @@ def bot_can_invite(member: Any) -> bool:
     return False
 
 
+def bot_can_promote(member: Any) -> bool:
+    """Si el bot puede promocionar a otro usuario a administrador.
+
+    En la Bot API el bot promueve con ``can_promote_members``; el dueño
+    del grupo siempre puede. Esto decide si el bot intenta darle a la
+    cuenta personal el permiso de llamadas antes de rendirse.
+    """
+    status = _status_name(getattr(member, "status", None))
+    if status in ("creator", "owner"):
+        return True
+    if status == "administrator":
+        return bool(getattr(member, "can_promote_members", False))
+    return False
+
+
 def member_is_in_chat(member: Any) -> bool:
     status = _status_name(getattr(member, "status", None))
     if status in ("creator", "owner", "administrator", "member"):
@@ -6886,8 +6901,11 @@ async def ensure_account_ready(
     """Deja a la cuenta personal en el grupo y comprueba manage_call.
 
     Si no está en el grupo, el bot puede invitarla con createChatInviteLink
-    solo si tiene can_invite_users. Si no, se pide al owner que la agregue
-    manualmente. Nunca se promociona ni se cambian permisos.
+    solo si tiene can_invite_users; si no, se pide al owner que la agregue
+    manualmente. Si está en el grupo pero le falta manage_call y el bot
+    puede promocionar (can_promote_members o dueño), el bot mismo la hace
+    administradora con can_manage_video_chats y vuelve a comprobar. Solo
+    si el bot no puede promocionar se pide hacerlo a mano.
     """
     join = join_fn or (lambda invite_hash: _import_invite(client, invite_hash))
     in_group: bool | None = None
@@ -6966,10 +6984,68 @@ async def ensure_account_ready(
             "agregue manualmente."
         )
     if not account_can_manage_call(permissions):
+        # El bot intenta darle el permiso él mismo: si puede promocionar
+        # (can_promote_members o es el dueño), la hace administradora con
+        # can_manage_video_chats (= manage_call en MTProto) y re-verifica.
+        # Solo pide ayuda manual si el bot no tiene permiso de promocionar
+        # o Telegram rechaza la promoción.
+        promoted = False
+        promote_note = ""
+        if bot is None:
+            promote_note = "el bot no está disponible para promocionarla"
+        else:
+            try:
+                bot_me = await bot.get_me()
+                bot_member = await bot.get_chat_member(
+                    chat_id, int(getattr(bot_me, "id", 0) or 0)
+                )
+            except Exception as exc:
+                promote_note = (
+                    "no pude comprobar si el bot puede promocionarla "
+                    f"({_short_error(exc)})"
+                )
+                bot_member = None
+            if bot_member is not None:
+                if bot_can_promote(bot_member):
+                    try:
+                        await bot.promote_chat_member(
+                            chat_id,
+                            int(account_id),
+                            can_manage_video_chats=True,
+                        )
+                        promoted = True
+                    except Exception as exc:
+                        promote_note = (
+                            "intenté darle el permiso y Telegram lo "
+                            f"rechazó ({_short_error(exc)})"
+                        )
+                else:
+                    promote_note = (
+                        "el bot no tiene can_promote_members en este grupo"
+                    )
+        if promoted:
+            try:
+                permissions = await _read_permissions(
+                    client, chat_id, account_id, refresh_fn
+                )
+            except Exception as exc:
+                raise TTPlayError(
+                    "Le di el permiso de llamadas a la cuenta personal, "
+                    "pero no pude re-verificarlo: "
+                    f"{_short_error(exc)}. Prueba /ttplay otra vez."
+                ) from exc
+            if account_can_manage_call(permissions):
+                return permissions
+            raise TTPlayError(
+                "Le di «Gestionar llamadas» a la cuenta personal, pero "
+                "Telegram aún no lo refleja. Espera unos segundos y "
+                "prueba /ttplay otra vez."
+            )
         raise TTPlayError(
             "La cuenta personal no tiene el permiso MTProto manage_call en "
-            "este grupo. Pide al owner que la haga administradora con "
-            "«Gestionar llamadas» de forma manual; el bot no cambia permisos."
+            "este grupo y no pude dárselo yo: "
+            f"{promote_note}. Pide al owner que la haga administradora "
+            "con «Gestionar llamadas» de forma manual."
         )
     return permissions
 
@@ -7053,6 +7129,9 @@ class _GroupSession:
     current: Track | None = None
     playing: bool = False
     call_active: bool = False
+    # Generación de la canción en curso: un StreamEnded tardío de la
+    # canción anterior no debe saltarse la siguiente de la cola.
+    generation: int = 0
 
 
 class CallPlaybackManager:
@@ -7196,12 +7275,30 @@ class CallPlaybackManager:
                     track = session.queue.popleft()
                     session.current = track
                     session.finished.clear()
+                    session.generation += 1
+                    generation = session.generation
+                    call_already_active = session.call_active
+                    had_previous = generation > 1
+                    queued_after = len(session.queue)
                 try:
                     path = await self._materialize(track)
                     await self.backend.play_audio(session.chat_id, path)
                     session.call_active = True
                     session.playing = True
-                    await session.finished.wait()
+                    if call_already_active or had_previous:
+                        # Siguiente de la cola: misma llamada, sin colgar
+                        # ni volver a llamar (y si la anterior falló, esta
+                        # sigue en cola sin cortar la llamada); se avisa.
+                        await self._notify(
+                            session.chat_id,
+                            f"▶️ Siguiente en la llamada: {track.display()}",
+                        )
+                    if queued_after:
+                        await self._notify(
+                            session.chat_id,
+                            f"📋 En cola quedan {queued_after} canción(es).",
+                        )
+                    await self._wait_finished(session, generation)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -7210,17 +7307,42 @@ class CallPlaybackManager:
                         f"⚠️ No pude reproducir «{track.display()}»: "
                         f"{_short_error(exc)}",
                     )
+                    # Si falló una canción pero hay más en cola, la llamada
+                    # sigue abierta y el bucle pasa a la siguiente sin
+                    # colgar ni volver a llamar. Los temporizadores de
+                    # salida solo se arman cuando la cola queda vacía.
+                    async with session.lock:
+                        if session.current is track:
+                            session.current = None
+                        if session.queue and session.call_active:
+                            session.generation += 1
+                            session.finished.clear()
                 finally:
                     session.playing = False
-                    session.current = None
+                    async with session.lock:
+                        if session.current is track:
+                            session.current = None
                     self._cleanup_track(track)
         except asyncio.CancelledError:
             raise
 
+    async def _wait_finished(self, session: _GroupSession, generation: int) -> None:
+        """Espera el fin de ESTA canción; ignora señales de la anterior."""
+        while True:
+            await session.finished.wait()
+            async with session.lock:
+                if session.generation != generation:
+                    return
+                if session.finished.is_set():
+                    return
+
     async def handle_stream_ended(self, chat_id: int) -> None:
         """Aviso del evento StreamEnded (solo audio) de PyTgCalls."""
         session = self._sessions.get(int(chat_id))
-        if session is not None and session.current is not None:
+        # Solo cuenta si hay una canción sonando de verdad: un StreamEnded
+        # tardío (de la canción anterior o de un intento fallido) no debe
+        # saltarse la siguiente canción de la cola.
+        if session is not None and session.playing and session.current is not None:
             session.finished.set()
 
     async def _disconnect_after(self, session: _GroupSession) -> None:
@@ -8321,7 +8443,11 @@ async def cmd_ttplay(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if result.position <= 1:
         reply = f"▶️ Reproduciendo en la llamada: {track.display()}"
     else:
-        reply = f"➕ En cola (posición {result.position}): {track.display()}"
+        reply = (
+            f"➕ En cola (posición {result.position}): {track.display()}. "
+            "Seguirá sonando en la misma llamada al terminar la anterior, "
+            "sin colgar ni volver a llamar."
+        )
     await message.reply_text(reply)
 
 

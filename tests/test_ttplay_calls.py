@@ -86,6 +86,8 @@ class FakeBot:
         self.me_id = me_id
         self.created: list[tuple[int, dict]] = []
         self.revoked: list[tuple[int, str]] = []
+        self.promoted: list[tuple[int, int, dict]] = []
+        self.promote_error: Exception | None = None
 
     async def get_chat_member(self, chat_id: int, user_id: int):
         value = self.members.get((chat_id, user_id))
@@ -97,6 +99,12 @@ class FakeBot:
 
     async def get_me(self):
         return SimpleNamespace(id=self.me_id)
+
+    async def promote_chat_member(self, chat_id: int, user_id: int, **kwargs):
+        self.promoted.append((chat_id, user_id, kwargs))
+        if self.promote_error is not None:
+            raise self.promote_error
+        return True
 
     async def create_chat_invite_link(self, chat_id: int, **kwargs):
         self.created.append((chat_id, kwargs))
@@ -233,10 +241,20 @@ class PermissionsTests(unittest.IsolatedAsyncioTestCase):
             await tc.ensure_account_ready(client, bot, 1, 42, join_fn=join_fn)
         self.assertEqual(bot.created, [])
 
-    async def test_missing_manage_call_blocks_even_if_bot_manages_video_chats(self):
+    async def test_missing_manage_call_bot_promotes_account_and_rechecks(self):
         # El permiso can_manage_video_chats del bot no sustituye manage_call
-        # de la cuenta personal. La cuenta sería administradora según Bot API,
-        # pero MTProto dice que no tiene manage_call.
+        # de la cuenta personal, pero si el bot puede promocionar
+        # (can_promote_members), el bot mismo le da el permiso a la cuenta
+        # real y vuelve a comprobar hasta que MTProto lo refleja.
+        class PromotingClient:
+            def __init__(self):
+                self.calls = 0
+
+            async def get_chat_member(self, chat_id, user_id):
+                self.calls += 1
+                # 1ª lectura: sin manage_call. Tras promocionar: con permiso.
+                return kurigram_member("ADMINISTRATOR", self.calls > 1)
+
         bot = FakeBot(
             {
                 (1, 42): member(
@@ -247,6 +265,34 @@ class PermissionsTests(unittest.IsolatedAsyncioTestCase):
                 (1, 999): member(
                     "administrator",
                     can_invite_users=True,
+                    can_promote_members=True,
+                    can_manage_video_chats=True,
+                ),
+            }
+        )
+        client = PromotingClient()
+        perms = await tc.ensure_account_ready(client, bot, 1, 42)
+        self.assertTrue(tc.account_can_manage_call(perms))
+        self.assertEqual(
+            bot.promoted, [(1, 42, {"can_manage_video_chats": True})]
+        )
+        self.assertEqual(bot.created, [])
+        self.assertEqual(bot.revoked, [])
+
+    async def test_missing_manage_call_bot_without_promote_permission_asks_owner(self):
+        # Si el bot no tiene can_promote_members, no intenta promocionar:
+        # avisa del motivo concreto y pide hacerlo a mano.
+        bot = FakeBot(
+            {
+                (1, 42): member(
+                    "administrator",
+                    can_invite_users=True,
+                    can_manage_video_chats=True,
+                ),
+                (1, 999): member(
+                    "administrator",
+                    can_invite_users=True,
+                    can_promote_members=False,
                     can_manage_video_chats=True,
                 ),
             }
@@ -255,8 +301,44 @@ class PermissionsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(tc.TTPlayError) as ctx:
             await tc.ensure_account_ready(client, bot, 1, 42)
         self.assertIn("manage_call", str(ctx.exception))
+        self.assertIn("can_promote_members", str(ctx.exception))
+        self.assertEqual(bot.promoted, [])
         self.assertEqual(bot.created, [])
         self.assertEqual(bot.revoked, [])
+
+    async def test_promote_rejected_reports_reason_and_asks_owner(self):
+        # Si Telegram rechaza la promoción, el error se reporta tal cual.
+        bot = FakeBot(
+            {
+                (1, 42): member("member"),
+                (1, 999): member("creator"),
+            }
+        )
+        bot.promote_error = RuntimeError("CHAT_ADMIN_REQUIRED")
+        client = FakeClient(kurigram_member("MEMBER", False))
+        with self.assertRaises(tc.TTPlayError) as ctx:
+            await tc.ensure_account_ready(client, bot, 1, 42)
+        self.assertIn("rechazó", str(ctx.exception))
+        self.assertEqual(
+            bot.promoted, [(1, 42, {"can_manage_video_chats": True})]
+        )
+
+    async def test_promoted_but_permission_not_yet_visible_asks_to_retry(self):
+        # Promoción OK pero MTProto aún no refleja manage_call: se avisa
+        # para reintentar, sin afirmar que ya funciona.
+        bot = FakeBot(
+            {
+                (1, 42): member("member"),
+                (1, 999): member("creator"),
+            }
+        )
+        client = FakeClient(kurigram_member("MEMBER", False))
+        with self.assertRaises(tc.TTPlayError) as ctx:
+            await tc.ensure_account_ready(client, bot, 1, 42)
+        self.assertIn("aún no lo refleja", str(ctx.exception))
+        self.assertEqual(
+            bot.promoted, [(1, 42, {"can_manage_video_chats": True})]
+        )
 
     async def test_invite_failure_revokes_link(self):
         bot = FakeBot(
@@ -344,6 +426,18 @@ class PermissionsTests(unittest.IsolatedAsyncioTestCase):
             tc.bot_can_invite(member("administrator", can_invite_users=False))
         )
         self.assertFalse(tc.bot_can_invite(member("member")))
+        self.assertTrue(tc.bot_can_promote(member("creator")))
+        self.assertTrue(
+            tc.bot_can_promote(
+                member("administrator", can_promote_members=True)
+            )
+        )
+        self.assertFalse(
+            tc.bot_can_promote(
+                member("administrator", can_promote_members=False)
+            )
+        )
+        self.assertFalse(tc.bot_can_promote(member("member")))
         self.assertTrue(tc.member_is_in_chat(member("member")))
         self.assertFalse(
             tc.member_is_in_chat(member("restricted", is_member=False))
@@ -802,6 +896,37 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         await wait_until(lambda: bool(messages))
         self.assertIn("No pude reproducir", messages[0][1])
         self.assertEqual(list(self.temp_root.iterdir()), [])
+
+    async def test_failed_first_song_still_plays_next_from_queue_same_call(self):
+        backend = FakeBackend()
+        messages = []
+
+        async def notify(chat_id, text):
+            messages.append((chat_id, text))
+
+        manager = await self.make_manager(
+            backend, notify=notify, disconnect_delay=0.05, leave_delay=5
+        )
+
+        async def fetch(url):
+            if url == "mala":
+                return None
+            return b"audio-" + url.encode()
+
+        manager.fetch_audio = fetch
+        await manager.enqueue(-1001, tc.Track("Mala", audio_url="mala"))
+        result = await manager.enqueue(-1001, tc.Track("Buena", audio_url="buena"))
+        self.assertEqual(result.position, 2)
+        self.assertFalse(result.starting_call)
+        await wait_until(lambda: len(backend.play_calls) == 1)
+        self.assertEqual(backend.play_calls[0][1], b"audio-buena")
+        await wait_until(
+            lambda: any("Siguiente en la llamada" in text for _, text in messages)
+        )
+        # La llamada nunca se cerró entre la canción fallida y la siguiente.
+        self.assertEqual(backend.leave_call_calls, [])
+        await manager.handle_stream_ended(-1001)
+        await wait_until(lambda: backend.leave_call_calls == [-1001])
 
     async def test_second_audio_candidate_is_used_when_first_download_fails(self):
         backend = FakeBackend()
