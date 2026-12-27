@@ -803,6 +803,73 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("No pude reproducir", messages[0][1])
         self.assertEqual(list(self.temp_root.iterdir()), [])
 
+    async def test_second_audio_candidate_is_used_when_first_download_fails(self):
+        backend = FakeBackend()
+        messages = []
+
+        async def notify(chat_id, text):
+            messages.append((chat_id, text))
+
+        manager = await self.make_manager(
+            backend, notify=notify, disconnect_delay=5
+        )
+        attempts = []
+
+        async def fetch(url):
+            attempts.append(url)
+            if url.endswith("uno.mp3"):
+                return None
+            return b"audio-dos"
+
+        manager.fetch_audio = fetch
+        track = tc.Track(
+            "A",
+            audio_url="https://cdn.example/uno.mp3",
+            audio_urls=(
+                "https://cdn.example/uno.mp3",
+                "https://cdn.example/dos.m4a",
+            ),
+            video_id="abcdefghijk",
+        )
+        await manager.enqueue(-1001, track)
+        await wait_until(lambda: len(backend.play_calls) == 1)
+        self.assertEqual(
+            attempts,
+            ["https://cdn.example/uno.mp3", "https://cdn.example/dos.m4a"],
+        )
+        self.assertEqual(backend.play_calls[0][1], b"audio-dos")
+        self.assertEqual(messages, [])
+
+    async def test_fallback_by_video_id_is_used_when_all_candidates_fail(self):
+        backend = FakeBackend()
+        messages = []
+
+        async def notify(chat_id, text):
+            messages.append((chat_id, text))
+
+        manager = await self.make_manager(
+            backend, notify=notify, disconnect_delay=5
+        )
+        manager.fetch_audio = AsyncMock(return_value=None)
+        fallback_calls = []
+
+        async def fallback(video_id):
+            fallback_calls.append(video_id)
+            return b"audio-respaldo"
+
+        manager.fetch_fallback = fallback
+        track = tc.Track(
+            "A",
+            audio_url="https://cdn.example/uno.mp3",
+            audio_urls=("https://cdn.example/uno.mp3",),
+            video_id="abcdefghijk",
+        )
+        await manager.enqueue(-1001, track)
+        await wait_until(lambda: len(backend.play_calls) == 1)
+        self.assertEqual(fallback_calls, ["abcdefghijk"])
+        self.assertEqual(backend.play_calls[0][1], b"audio-respaldo")
+        self.assertEqual(messages, [])
+
     async def test_play_error_after_download_cleans_temp_files(self):
         backend = FakeBackend()
         backend.play_audio = AsyncMock(side_effect=RuntimeError("sin red"))
@@ -1870,6 +1937,40 @@ class BotWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["title"], "Tema")
         self.assertEqual(data["source"], "YouTube")
         self.assertEqual(data["page_url"], link)
+        self.assertEqual(data["audio_urls"], ["https://cdn.example/a.mp3"])
+        self.assertEqual(data["video_id"], "abcdefghijk")
+
+    async def test_ttplay_resolve_returns_all_audio_candidates(self):
+        link = "https://www.youtube.com/watch?v=abcdefghijk"
+        info = {
+            "title": "Ana - Tema",
+            "results": [
+                {
+                    "download": "https://cdn.example/uno.mp3",
+                    "type": "audio",
+                    "extension": "mp3",
+                },
+                {
+                    "download": "https://cdn.example/dos.m4a",
+                    "type": "audio",
+                    "extension": "m4a",
+                },
+            ],
+        }
+        with (
+            patch.object(bot, "youtube_link", AsyncMock(return_value=link)),
+            patch.object(bot, "yoyo_json", AsyncMock(return_value=info)),
+            patch.object(
+                bot, "youtube_details", AsyncMock(return_value={"title": "Ana - Tema"})
+            ),
+        ):
+            data = await bot._ttplay_resolve("ana tema")
+        self.assertEqual(data["audio_url"], "https://cdn.example/uno.mp3")
+        self.assertEqual(
+            data["audio_urls"],
+            ["https://cdn.example/uno.mp3", "https://cdn.example/dos.m4a"],
+        )
+        self.assertEqual(data["video_id"], "abcdefghijk")
 
     async def test_cmd_ttplay_works_for_any_member_without_owner(self):
         track = tc.Track("Tema", "Ana", "https://cdn.example/a.mp3", "YouTube")
