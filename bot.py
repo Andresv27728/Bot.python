@@ -91,7 +91,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.59"
+VERSION = "3.60"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -6984,45 +6984,48 @@ async def ensure_account_ready(
             "agregue manualmente."
         )
     if not account_can_manage_call(permissions):
-        # El bot intenta darle el permiso él mismo: si puede promocionar
-        # (can_promote_members o es el dueño), la hace administradora con
-        # can_manage_video_chats (= manage_call en MTProto) y re-verifica.
-        # Solo pide ayuda manual si el bot no tiene permiso de promocionar
-        # o Telegram rechaza la promoción.
+        # El bot intenta darle el permiso él mismo: la hace administradora
+        # con can_manage_video_chats (= manage_call en MTProto) y
+        # re-verifica. Si el bot tiene can_promote_members (o es el dueño)
+        # Telegram acepta; si no, rechaza y el mensaje dice el motivo
+        # exacto. No se depende de una lectura previa del permiso del bot:
+        # si esa lectura falla, se intenta promocionar igual.
         promoted = False
         promote_note = ""
         if bot is None:
             promote_note = "el bot no está disponible para promocionarla"
         else:
+            may_promote = True
             try:
                 bot_me = await bot.get_me()
                 bot_member = await bot.get_chat_member(
                     chat_id, int(getattr(bot_me, "id", 0) or 0)
                 )
+                may_promote = bot_can_promote(bot_member)
             except Exception as exc:
                 promote_note = (
-                    "no pude comprobar si el bot puede promocionarla "
+                    "no pude comprobar mi propio permiso "
                     f"({_short_error(exc)})"
                 )
-                bot_member = None
-            if bot_member is not None:
-                if bot_can_promote(bot_member):
-                    try:
-                        await bot.promote_chat_member(
-                            chat_id,
-                            int(account_id),
-                            can_manage_video_chats=True,
-                        )
-                        promoted = True
-                    except Exception as exc:
-                        promote_note = (
-                            "intenté darle el permiso y Telegram lo "
-                            f"rechazó ({_short_error(exc)})"
-                        )
-                else:
-                    promote_note = (
-                        "el bot no tiene can_promote_members en este grupo"
+            if may_promote:
+                try:
+                    await bot.promote_chat_member(
+                        chat_id,
+                        int(account_id),
+                        can_manage_video_chats=True,
                     )
+                    promoted = True
+                except Exception as exc:
+                    promote_note = (
+                        "intenté darle el permiso y Telegram lo rechazó "
+                        f"({_short_error(exc)}); si el bot es administrador "
+                        "le falta «Añadir nuevos administradores» "
+                        "(can_promote_members)"
+                    )
+            elif not promote_note:
+                promote_note = (
+                    "el bot no tiene can_promote_members en este grupo"
+                )
         if promoted:
             try:
                 permissions = await _read_permissions(

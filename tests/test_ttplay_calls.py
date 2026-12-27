@@ -340,6 +340,27 @@ class PermissionsTests(unittest.IsolatedAsyncioTestCase):
             bot.promoted, [(1, 42, {"can_manage_video_chats": True})]
         )
 
+    async def test_promote_attempted_even_if_bot_permission_read_fails(self):
+        # Si leer el permiso del propio bot falla, igual se intenta la
+        # promoción y deja que Telegram decida; tras promocionar se
+        # re-verifica manage_call de la cuenta real.
+        class PromotingClient:
+            def __init__(self):
+                self.calls = 0
+
+            async def get_chat_member(self, chat_id, user_id):
+                self.calls += 1
+                return kurigram_member("ADMINISTRATOR", self.calls > 1)
+
+        bot = FakeBot({(1, 42): member("member")})
+        bot.get_chat_member = AsyncMock(side_effect=RuntimeError("sin acceso"))
+        client = PromotingClient()
+        perms = await tc.ensure_account_ready(client, bot, 1, 42)
+        self.assertTrue(tc.account_can_manage_call(perms))
+        self.assertEqual(
+            bot.promoted, [(1, 42, {"can_manage_video_chats": True})]
+        )
+
     async def test_invite_failure_revokes_link(self):
         bot = FakeBot(
             {
