@@ -91,7 +91,7 @@ SELF_PATH = Path(__file__).resolve()
 TOKEN_FILE = SELF_PATH.with_name("token.txt")
 TOKEN_PATTERN = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 
-VERSION = "3.56"
+VERSION = "3.57"
 START_TIME = time.time()
 LAST_UPDATE_CHECK = START_TIME
 
@@ -6982,6 +6982,11 @@ class Track:
     source: str = ""
     page_url: str = ""
     temp_dir: str | None = None
+    # Enlaces alternativos (mismo orden que /mp3) y respaldo por video_id:
+    # un enlace de YOSOYYO puede caducar o fallar al descargarlo, y con un
+    # solo enlace la llamada se quedaba sin audio ("No pude descargar...").
+    audio_urls: tuple[str, ...] = ()
+    video_id: str = ""
 
     def display(self) -> str:
         return f"{self.artist} - {self.title}" if self.artist else self.title
@@ -7005,6 +7010,16 @@ async def resolve_track(query: str, *, resolve_fn) -> Track:
     audio = str(data.get("audio_url") or "").strip()
     if not AUDIO_URL_PATTERN.match(audio):
         raise TTPlayError(f"No encontré audio para «{text}».")
+    # Candidatos alternativos que trae el resolvedor (hasta 5, como /mp3).
+    raw_candidates = data.get("audio_urls") or ()
+    candidates: list[str] = []
+    if isinstance(raw_candidates, (list, tuple)):
+        for item in raw_candidates:
+            url = str(item or "").strip()
+            if url and AUDIO_URL_PATTERN.match(url) and url not in candidates:
+                candidates.append(url)
+    if audio not in candidates:
+        candidates.insert(0, audio)
     title = str(data.get("title") or "").strip() or text
     artist = str(data.get("artist") or "").strip()
     return Track(
@@ -7013,6 +7028,8 @@ async def resolve_track(query: str, *, resolve_fn) -> Track:
         audio_url=audio,
         source=str(data.get("source") or ""),
         page_url=str(data.get("page_url") or ""),
+        audio_urls=tuple(candidates[:5]),
+        video_id=str(data.get("video_id") or "").strip(),
     )
 
 
@@ -7056,9 +7073,13 @@ class CallPlaybackManager:
         leave_delay: float = LEAVE_GROUP_DELAY_SECONDS,
         temp_dir: str | Path | None = None,
         notify=None,
+        fetch_fallback=None,
     ):
         self.backend = backend
         self.fetch_audio = fetch_audio
+        # Respaldo opcional por video_id (TubeAPI, como en /mp3) si todos
+        # los enlaces de YOSOYYO fallan al descargar.
+        self.fetch_fallback = fetch_fallback
         self.disconnect_delay = float(disconnect_delay)
         self.leave_delay = float(leave_delay)
         self._temp_root = Path(temp_dir) if temp_dir is not None else None
@@ -7100,7 +7121,26 @@ class CallPlaybackManager:
             track.temp_dir = None
 
     async def _materialize(self, track: Track) -> Path:
-        blob = await self.fetch_audio(track.audio_url)
+        # Un solo enlace puede caducar o fallar (403/timeout/peso): se prueban
+        # los candidatos en orden, igual que /mp3 prueba hasta 5.
+        urls: list[str] = []
+        for url in (track.audio_urls or ()) + (track.audio_url,):
+            url = str(url or "").strip()
+            if url and url not in urls:
+                urls.append(url)
+        blob = None
+        for url in urls:
+            try:
+                blob = await self.fetch_audio(url)
+            except Exception:
+                blob = None
+            if blob:
+                break
+        if not blob and self.fetch_fallback is not None and track.video_id:
+            try:
+                blob = await self.fetch_fallback(track.video_id)
+            except Exception:
+                blob = None
         if not blob:
             raise TTPlayError("No pude descargar el audio; prueba con otra canción.")
         folder = Path(tempfile.mkdtemp(prefix="ttplay-", dir=self._temp_root))
@@ -8160,6 +8200,18 @@ async def _ttplay_fetch_audio(audio_url: str) -> bytes | None:
     return await asyncio.to_thread(_download_media, audio_url)
 
 
+async def _ttplay_fetch_fallback(video_id: str) -> bytes | None:
+    """Respaldo como en /mp3: TubeAPI convierte el vídeo y se descarga."""
+    try:
+        media = await tubeapi_media(video_id, "mp3")
+    except Exception:
+        return None
+    url = str(media.get("url") or "").strip()
+    if not url:
+        return None
+    return await asyncio.to_thread(_download_media, url)
+
+
 async def _ttplay_resolve(query: str) -> dict:
     """Misma ruta de audio que /mp3: youtube_link y YOSOYYO en formato mp3."""
     link = await youtube_link(query)
@@ -8174,9 +8226,16 @@ async def _ttplay_resolve(query: str) -> dict:
         raise TTPlayError(
             "No hay enlaces de audio para esa canción. Prueba con otra."
         )
-    audio_url = str(candidates[0].get("download") or "").strip()
-    if not audio_url:
+    # Como /mp3: se guardan hasta 5 enlaces. El primero puede caducar o
+    # fallar al descargarlo en el servidor; los demás son el reintento.
+    audio_urls: list[str] = []
+    for item in candidates[:5]:
+        url = str(item.get("download") or "").strip()
+        if url and url not in audio_urls:
+            audio_urls.append(url)
+    if not audio_urls:
         raise TTPlayError("La API no devolvió un enlace de audio.")
+    audio_url = audio_urls[0]
 
     details: dict = {}
     if video_id:
@@ -8190,6 +8249,8 @@ async def _ttplay_resolve(query: str) -> dict:
         "title": title or query,
         "artist": artist,
         "audio_url": audio_url,
+        "audio_urls": audio_urls,
+        "video_id": video_id or "",
         "source": "YouTube",
         "page_url": link,
     }
@@ -8208,7 +8269,10 @@ def _ttplay_manager(context: ContextTypes.DEFAULT_TYPE, config):
                 pass
 
         manager = CallPlaybackManager(
-            backend, _ttplay_fetch_audio, notify=notify
+            backend,
+            _ttplay_fetch_audio,
+            notify=notify,
+            fetch_fallback=_ttplay_fetch_fallback,
         )
         backend.on_stream_ended = manager.handle_stream_ended
         _TTPLAY_MANAGER = manager
